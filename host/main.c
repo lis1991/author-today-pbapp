@@ -586,9 +586,13 @@ static int handler(int type, int par1, int par2)
         lua_event(type, par1, par2);
         break;
     case EVT_FOREGROUND:
+        /* БЕЗ SetActiveTask (патч 0004): лог сеанса 3207 показал, что после
+         * каждого ухода в фон приходил ровно один отложенный возврат фокуса
+         * (EVT 95 + FOREGROUND, par1=наш gid) — отложенный эффект этой
+         * «подстраховки» из 0002/0003. Из-за него Home «не отпускала»
+         * приложение с первого раза. Во всех FOREGROUND и так isActive=1:
+         * вызов был холостым и только вставал в очередь системы. */
         log_task_state("foreground");
-        /* Фокус дали — подстраховка: явно просим ещё раз. */
-        logmarkf("SetActiveTask(foreground)=%d", SetActiveTask(GetCurrentTask(), 0));
         lua_event(type, par1, par2);
         break;
     case EVT_BACKGROUND:
@@ -596,10 +600,11 @@ static int handler(int type, int par1, int par2)
          * 0002 мы пытались вернуть фокус здесь — получился ping-pong с
          * bookshelf/taskmgr: они не успевают дорисовать домашний экран
          * (белый экран, ввод заблокирован; лог 2026-12-06, сеанс 2565).
-         * Фокус запрашиваем только при старте (EVT_INIT) и когда его
-         * вернули нам (EVT_FOREGROUND). Повторный тап по иконке приложения
-         * активирует существующий процесс (OpenTask: "make active
-         * existing process of specified exe if exist"). */
+         * Фокус запрашиваем ровно один раз — при старте (EVT_INIT, это
+         * починило «тапы не доходят»). Попутно выяснено (лог 3207, строки
+         * 1-18): повторный тап по иконке на этой прошивке НЕ активирует
+         * существующий процесс, а закрывает его (SUBTASKCLOSE) и запускает
+         * заново — состояние между сессиями надо хранить на диске. */
         log_task_state("background");
         log_tasks("background");
         lua_event(type, par1, par2);
