@@ -11,9 +11,14 @@ AuthorTodayClient/AuthorTodayStorage/AuthorTodayFB2/ATWebParse/ATUtils
 
 Wi-Fi: тап по «Wi-Fi + библиотека» показывает экран «Подключение…» с кнопкой
 «Отмена» (NetConnect может открыть системный диалог прошивки — его
-подтверждает пользователь). Дальше:
-  EVT_NET_CONNECTED (256)    -> загрузка библиотеки;
-  EVT_NET_DISCONNECTED (257) -> сообщение «Wi-Fi недоступен».
+подтверждает пользователь). На 6.x NetConnect(NULL) — БЛОКИРУЮЩИЙ модальный
+вызов: EVT_NET_CONNECTED он «съедает» внутри своего окна, до нас событие НЕ
+доходит (проверено на PB632/U632.6.11: в логе rc=0, события 256 нет).
+Поэтому результат определяем по коду возврата — как KOReader
+(NetworkMgr:turnOnWifi: `if inkview.NetConnect(nil) == C.NET_OK then`):
+  rc == 0 (NET_OK)           -> сеть уже есть, грузим библиотеку сразу;
+  EVT_NET_DISCONNECTED (257) -> сообщение «Wi-Fi недоступен» (страховка);
+  rc ~= 0                    -> тоже «Wi-Fi недоступен».
 ]]
 
 local host = require("host")
@@ -121,18 +126,11 @@ end
 -- Wi-Fi и загрузка данных
 -- ------------------------------------------------------------------
 
-local function start_wifi()
-    state.connecting = true
-    state.screen = "connecting"
-    draw()                       -- feedback ДО блокирующего NetConnect
-    local rc = host.net_connect()
-    host.log("net_connect rc:", rc)
-end
-
-local function cancel_wifi()
-    state.connecting = false
-    host.net_disconnect()
-    go_home()
+local function wifi_unavailable()
+    show_message("Wi-Fi недоступен",
+        "Подключиться к сети не удалось.\n\n"
+        .. "Включите Wi-Fi в настройках читалки и нажмите "
+        .. "«Wi-Fi + библиотека» снова.")
 end
 
 local function fetch_library()
@@ -170,6 +168,31 @@ local function fetch_library()
         host.hourglass(false)
         show_message("Ошибка", tostring(err))
     end
+end
+
+local function start_wifi()
+    state.connecting = true
+    state.screen = "connecting"
+    draw()                       -- feedback ДО блокирующего NetConnect
+    local rc = host.net_connect()
+    host.log("net_connect rc:", rc)
+    -- На 6.x NetConnect блокирующий и модальный: EVT_NET_CONNECTED он
+    -- обрабатывает внутри своего окна и до нас НЕ доносит (в логе видно
+    -- rc=0 без события 256). Сеть определяется по коду возврата, как в
+    -- KOReader NetworkMgr:turnOnWifi: NET_OK (0) — подключено, грузим сразу.
+    if rc == 0 then
+        state.connecting = false
+        fetch_library()
+    else
+        state.connecting = false
+        wifi_unavailable()
+    end
+end
+
+local function cancel_wifi()
+    state.connecting = false
+    host.net_disconnect()
+    go_home()
 end
 
 local function download_book(work)
@@ -305,18 +328,20 @@ function app.on_event(evtype, par1, par2)
         handle_tap(par1, par2)
     elseif evtype == 25 then      -- EVT_KEYPRESS (par1 = IV_KEY_*)
         handle_key(par1)
-    elseif evtype == 256 then     -- EVT_NET_CONNECTED
+    elseif evtype == 256 then     -- EVT_NET_CONNECTED. Страховка: на 6.x
+                                  -- модальный NetConnect «съедает» это
+                                  -- событие и до нас оно не доходит, сеть
+                                  -- обрабатывается в start_wifi по rc.
         host.log("app: net connected")
-        state.connecting = false
-        fetch_library()
+        if state.connecting then
+            state.connecting = false
+            fetch_library()
+        end
     elseif evtype == 257 then     -- EVT_NET_DISCONNECTED
         host.log("app: net disconnected")
         if state.connecting then
             state.connecting = false
-            show_message("Wi-Fi недоступен",
-                "Подключиться к сети не удалось.\n\n"
-                .. "Включите Wi-Fi в настройках читалки и нажмите "
-                .. "«Wi-Fi + библиотека» снова.")
+            wifi_unavailable()
         end
     elseif evtype == 22 then      -- EVT_EXIT
         host.log("app: exit")

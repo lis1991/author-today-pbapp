@@ -295,12 +295,25 @@ static int l_update_done(lua_State *L) { (void)L; WaitForUpdateComplete(); retur
  * подключения, ни EVT_NET_* (симптом: «вообще не соединяется»).
  * WiFiPower(1) включает радио, после чего NetConnect(NULL) подключается
  * через дефолтный профиль; если прошивке нужно участие пользователя,
- * именно она показывает системное окно подключения. */
+ * именно она показывает системное окно подключения.
+ *
+ * ДВА ВАЖНЫХ СВОЙСТВА (проверено на PB632 / U632.6.11):
+ * 1. NetConnect(NULL) БЛОКИРУЮЩИЙ и модальный: пока идёт подключение,
+ *    он сам крутит внутренний цикл событий, и EVT_NET_CONNECTED (256)
+ *    «съедается» внутри — до нашего главного цикла оно НЕ доходит.
+ *    Поэтому код возврата (NET_OK = 0) — единственный надёжный сигнал
+ *    «сеть есть», так же ориентируется KOReader.
+ * 2. Поэтому res_init() дергаем сразу после успешного возврата, не
+ *    дожидаясь EVT_NET_CONNECTED: иначе /etc/resolv.conf останется
+ *    старым и curl упадёт с «Could not resolve host» (glibc bug 984). */
 static int l_net_connect(lua_State *L)
 {
     (void)L;
     WiFiPower(1);
-    lua_pushinteger(L, NetConnect(NULL));
+    int rc = NetConnect(NULL);
+    if (rc == 0 /* NET_OK */)
+        res_init(); /* сеть уже поднята — перечитать DNS-конфиг сразу */
+    lua_pushinteger(L, rc);
     return 1;
 }
 /* host.net_disconnect() -> int */
