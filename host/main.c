@@ -386,6 +386,11 @@ static void draw_bootstrap_error(const char *err)
  * не нужен: приложение работает по одиночным тапам и клавишам). */
 static int handler(int type, int par1, int par2)
 {
+    /* ОТЛАДКА (убрать после диагностики): каждое событие — строка в
+     * atsync-crash.log, чтобы видеть, что реально шлёт прошивка
+     * при тапах и нажатиях клавиш (нумерация pointer-событий
+     * различается между старыми и новыми прошивками). */
+    logmarkf("EVT type=%d par1=%d par2=%d", type, par1, par2);
     switch (type) {
     case EVT_INIT:
         logmark("EVT_INIT: enter");
