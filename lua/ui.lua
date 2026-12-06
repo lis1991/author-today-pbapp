@@ -17,19 +17,28 @@ local ui = {
 
     BLACK = 0x000000, DARK = 0x333333, GRAY = 0x888888,
     LIGHT = 0xdddddd, PAPER = 0xffffff,
-
-    HEADER_H = 44, FOOTER_H = 30, MARGIN = 12,
 }
 
 local font_name = "Liberation"
-local font_size = 26
+-- Базовый размер шрифта — от высоты экрана: PB Era (1264x1680, ~300 dpi)
+-- получает ~52 px (текст ~4.4 мм — читабельно), старшие/меньшие экраны —
+-- пропорционально. Фиксируется настройкой font_size в
+-- <data_dir>/settings/author_today.lua.
+local function default_font_size()
+    return math.max(34, math.min(60, math.floor(host.screen_height() / 32)))
+end
 
 function ui.init(opts)
     opts = opts or {}
     font_name = opts.font_name or font_name
-    font_size = tonumber(opts.font_size) or font_size
+    font_size = tonumber(opts.font_size) or default_font_size()
     host.set_font(font_name, font_size)
-    ui.row_h = host.font_height() + 14
+    -- Строка списка = хитзона: высота 2 шрифта (~9-11 мм на e-ink 300 dpi),
+    -- чтобы в неё попадал палец; рамки экрана масштабируются от шрифта.
+    ui.row_h = host.font_height() * 2
+    ui.HEADER_H = host.font_height() + 24
+    ui.FOOTER_H = host.font_height() + 16
+    ui.MARGIN = 16
 end
 
 function ui.W() return host.screen_width() end
