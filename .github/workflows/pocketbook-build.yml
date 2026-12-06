@@ -90,6 +90,14 @@
 #      нет N+1 — падение между ними; строка "CRASH: signal ..." — segfault в
 #      нашем коде, последняя веха показывает место.
 #
+# v7 — фикс require('app') (диагноз из crash-лога на устройстве: LuaJIT
+#   работал, но require не находил модули). /proc/self/exe = .../applications/
+#   atsync.app, поэтому старый exec_dir был /mnt/ext1/applications — на уровень
+#   ВЫШЕ каталога с Lua (applications/atsync/). Теперь каталог приложения =
+#   dirname(exe) + имя бинаря без ".app". Текст ошибки require пишется в
+#   atsync-crash.log и выводится на экран читалки при EVT_SHOW. Пуш изменений
+#   host/ или lua/ теперь тоже запускает сборку автоматически.
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -119,12 +127,14 @@ on:
         type: boolean
         required: false
         default: true
-  # Автозапуск при пуше правок этого workflow — чтобы доводить CI без
-  # ручного клика (на push inputs пустые -> softfp, strip=true).
+  # Автозапуск при пуше правок workflow или кода хоста/Lua — чтобы доводить
+  # CI без ручного клика (на push inputs пустые -> softfp, strip=true).
   push:
     branches: [ main ]
     paths:
       - '.github/workflows/pocketbook-build.yml'
+      - 'host/**'
+      - 'lua/**'
 
 jobs:
   build:
