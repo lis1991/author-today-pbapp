@@ -78,6 +78,13 @@ static char G_exec_dir[1024] = {0};
  * экране при EVT_SHOW, чтобы «Crash» не был единственной информацией. */
 static char G_bootstrap_errbuf[512] = {0};
 static const char *G_bootstrap_error = NULL;
+/* Текст ошибки ПОСЛЕДНЕГО on_event под pcall. Ошибка отрисовки невидима
+ * ни на экране (draw умирает до host.update — e-ink не обновляется,
+ * «ничего не появляется»), ни в crash.log (раньше писали только в
+ * at_sync.log). Теперь дублируем в crash.log и ПОКАЗЫВАЕМ на экране
+ * при следующей попытке отрисовки (лог 2026-12-06, сеанс 1647). */
+static char G_lua_errbuf[512] = {0};
+static const char *G_lua_error = NULL;
 
 /* ------------------------------------------------------------------ */
 /* Утилиты                                                            */
@@ -116,6 +123,31 @@ static void mkdirs(const char *path)
         }
     }
     mkdir(buf, 0755);
+}
+
+/* Одноразовый дамп каталогов шрифтов в crash.log: если ни одно имя не
+ * открылось, из следующего лога будет видно, какие шрифты есть вообще. */
+static void scan_and_log_fonts(void)
+{
+    static int done = 0;
+    const char *dirs[] = { "/ebrmain/fonts", "/usr/share/fonts" };
+    int di;
+
+    if (done) return;
+    done = 1;
+    for (di = 0; di < 2; di++) {
+        DIR *d = opendir(dirs[di]);
+        struct dirent *e;
+        int n = 0;
+        if (!d) { logmarkf("FONTS: opendir(%s) failed", dirs[di]); continue; }
+        logmarkf("FONTS: %s:", dirs[di]);
+        while ((e = readdir(d)) != NULL && n < 30) {
+            if (e->d_name[0] == '.') continue;
+            logmarkf("FONTS:   %s", e->d_name);
+            n++;
+        }
+        closedir(d);
+    }
 }
 
 /* Каталог приложения: dirname(/proc/self/exe) + имя бинаря без ".app".
@@ -174,15 +206,27 @@ static int l_invert_area(lua_State *L)
                (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4));
     return 0;
 }
-/* host.set_font(name, size) — aa=1 (сглаживание), как в стандартных примерах SDK */
+/* host.set_font(name, size) — aa=1 (сглаживание), как в стандартных примерах SDK.
+ * Если имя не открылось, пробуем типовые прошивочные (на U632.6.11 набор
+ * шрифтов может отличаться — подозреваемая причина «белого экрана»), при
+ * полном провале дампим список шрифтов устройства в crash.log. */
 static int l_set_font(lua_State *L)
 {
+    static const char *fallbacks[] = { "Liberation", "LiberationMono",
+                                       "NotoSans", "Dutch801", "Century" };
     const char *name = luaL_checkstring(L, 1);
     int size = (int)luaL_checkinteger(L, 2);
+    int i;
+
     if (G_font) CloseFont(G_font);
     G_font = OpenFont((char *)name, size, 1);
-    c_log("set_font('%s', %d) -> %s", name, size, G_font ? "ok" : "FAILED");
-    if (!G_font) luaL_error(L, "host.set_font: не удалось открыть шрифт '%s'", name);
+    for (i = 0; !G_font && i < (int)(sizeof(fallbacks) / sizeof(fallbacks[0])); i++)
+        G_font = OpenFont((char *)fallbacks[i], size, 1);
+    logmarkf("FONT: '%s' %d -> %s", name, size, G_font ? "ok" : "FAILED");
+    if (!G_font) {
+        scan_and_log_fonts();
+        luaL_error(L, "host.set_font: не удалось открыть шрифт '%s'", name);
+    }
     return 0;
 }
 /* host.font_height() -> int (поле ifont.height) */
@@ -219,6 +263,9 @@ static int l_text_height(lua_State *L)
 static int l_update(lua_State *L)
 {
     const char *mode = luaL_optstring(L, 1, "full");
+    /* След «отрисовка дошла до обновления e-ink»: если этой строки в
+     * crash.log нет, draw() умер раньше — ищем LUA ERROR выше по логу. */
+    logmarkf("DRAW: host.update(%s)", mode);
     if (strcmp(mode, "partial") == 0)
         PartialUpdate(0, 0, ScreenWidth(), ScreenHeight());
     else if (strcmp(mode, "hq") == 0)
@@ -364,7 +411,11 @@ static void lua_event(int type, int par1, int par2)
     lua_pushinteger(G_L, par1);
     lua_pushinteger(G_L, par2);
     if (lua_pcall(G_L, 3, 0, 0) != 0) {
-        c_log("Lua error in on_event(%d,%d,%d): %s", type, par1, par2, lua_tostring(G_L, -1));
+        const char *err = lua_tostring(G_L, -1);
+        snprintf(G_lua_errbuf, sizeof(G_lua_errbuf), "Ошибка Lua on_event(%d):\n%s",
+                 type, err ? err : "(нет текста)");
+        G_lua_error = G_lua_errbuf;
+        logmarkf("LUA ERROR %s", G_lua_errbuf); /* crash.log: ошибка видима */
         lua_pop(G_L, 1);
     }
     lua_pop(G_L, 1); /* app */
@@ -583,17 +634,25 @@ static int handler(int type, int par1, int par2)
             break;
         }
         logmark("EVT_SHOW: -> app.on_event");
+        G_lua_error = NULL;
         lua_event(type, par1, par2);
+        /* draw() упал до host.update (напр., шрифт) — вместо немого белого
+         * экрана показываем текст ошибки прямо на e-ink. */
+        if (G_lua_error) draw_bootstrap_error(G_lua_error);
         break;
     case EVT_FOREGROUND:
-        /* БЕЗ SetActiveTask (патч 0004): лог сеанса 3207 показал, что после
-         * каждого ухода в фон приходил ровно один отложенный возврат фокуса
-         * (EVT 95 + FOREGROUND, par1=наш gid) — отложенный эффект этой
-         * «подстраховки» из 0002/0003. Из-за него Home «не отпускала»
-         * приложение с первого раза. Во всех FOREGROUND и так isActive=1:
-         * вызов был холостым и только вставал в очередь системы. */
+        /* Реактивация задачи (тап по иконке, «штатно»: EVT 95 + FOREGROUND
+         * par1=наш gid; лог 1647 — происходит и без всякого SetActiveTask,
+         * так что теория 0004 про «хвост очереди» была неверна, вызов
+         * удалён как лишний). Прошивка отдаёт нам экран и ЖДЁТ перерисовки:
+         * EVT_SHOW приходит один раз за жизнь процесса, поэтому после
+         * реактивации никто не рисовал — белый экран с «мёртвыми» тапами.
+         * Лечим: шлём в Lua повторный EVT_SHOW — app.on_event(23) = draw(). */
         log_task_state("foreground");
+        G_lua_error = NULL;
         lua_event(type, par1, par2);
+        lua_event(23, 0, 0);
+        if (G_lua_error) draw_bootstrap_error(G_lua_error);
         break;
     case EVT_BACKGROUND:
         /* Home-кнопка/переключение задач: уходим в фон БЕЗ борьбы. В патче
