@@ -34,6 +34,7 @@
 #include <time.h>
 #include <errno.h>
 #include <libgen.h>
+#include <resolv.h> /* res_init(): перечитать /etc/resolv.conf после коннекта */
 
 #ifdef AT_HOST_DESKTOP
 #include "inkview_stub.h" /* только для gcc -fsyntax-only на ПК, на устройстве не используется */
@@ -283,12 +284,36 @@ static int l_hourglass(lua_State *L)
 /* host.update_done() — дождаться завершения перерисовки */
 static int l_update_done(lua_State *L) { (void)L; WaitForUpdateComplete(); return 0; }
 
-/* host.net_connect() -> int; появление сети приходит событием on_net(true) */
-static int l_net_connect(lua_State *L) { (void)L; lua_pushinteger(L, NetConnect(NULL)); return 1; }
+/* host.net_connect() -> int; события сети приходят как on_net(256/257).
+ *
+ * Порядок ВАЖЕН и повторяет KOReader
+ * (frontend/device/pocketbook/device.lua, NetworkMgr:turnOnWifi):
+ *     inkview.WiFiPower(1)
+ *     if inkview.NetConnect(nil) == C.NET_OK then ...
+ * На прошивках 6.x NetConnect(NULL) НЕ включает радиомодуль сам: при
+ * выключенном Wi-Fi он молча завершается с ошибкой — ни системного окна
+ * подключения, ни EVT_NET_* (симптом: «вообще не соединяется»).
+ * WiFiPower(1) включает радио, после чего NetConnect(NULL) подключается
+ * через дефолтный профиль; если прошивке нужно участие пользователя,
+ * именно она показывает системное окно подключения. */
+static int l_net_connect(lua_State *L)
+{
+    (void)L;
+    WiFiPower(1);
+    lua_pushinteger(L, NetConnect(NULL));
+    return 1;
+}
 /* host.net_disconnect() -> int */
 static int l_net_disconnect(lua_State *L) { (void)L; lua_pushinteger(L, NetDisconnect()); return 1; }
-/* host.net_status() -> int (NET_OK / NET_CONNECTED / ...) */
+/* host.net_status() -> int (NET_OK / NET_CONNECTED / ...)
+ * NET_CONNECTED (0x0F00) — битовая МАСКА состояний «есть линк»:
+ * проверять как band(net_status(), 0x0F00) ~= 0 (так делает KOReader:
+ * NetworkMgr:isWifiOn = QueryNetwork() & NET_CONNECTED). */
 static int l_net_status(lua_State *L) { (void)L; lua_pushinteger(L, QueryNetwork()); return 1; }
+/* host.net_ping() -> int — keep-alive Wi-Fi. NetMgrPing() есть с FW 5.8
+ * (нашей U632.6.11 — есть); KOReader пингует раз в 30 с, чтобы прошивка
+ * не разорвала соединение по таймауту неактивности задачи. */
+static int l_net_ping(lua_State *L) { (void)L; lua_pushinteger(L, NetMgrPing()); return 1; }
 
 /* host.sleep(seconds) — пауза между запросами (плагин ждёт request_delay) */
 static int l_sleep(lua_State *L)
@@ -609,6 +634,7 @@ static int handler(int type, int par1, int par2)
                     { "net_connect",   l_net_connect },
                     { "net_disconnect", l_net_disconnect },
                     { "net_status",    l_net_status },
+                    { "net_ping",      l_net_ping },
                     { "sleep",         l_sleep },
                     { "time",          l_time },
                     { "quit",          l_quit },
@@ -721,6 +747,15 @@ static int handler(int type, int par1, int par2)
     case EVT_POINTERDOWN:
     case EVT_POINTERUP:
     case EVT_NET_CONNECTED:
+        /* glibc парсит /etc/resolv.conf один раз за процесс (glibc bug 984;
+         * тот же обход в KOReader device.lua, NetworkMgr:isConnected):
+         * если приложение стартовало при выключенном Wi-Fi, резолвер
+         * остался без nameserver — после коннекта DNS не заработает и
+         * curl вернёт «Could not resolve host». res_init() заставляет
+         * перечитать конфиг. */
+        res_init();
+        lua_event(type, par1, par2);
+        break;
     case EVT_NET_DISCONNECTED:
         lua_event(type, par1, par2);
         break;

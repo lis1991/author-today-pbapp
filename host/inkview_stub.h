@@ -122,6 +122,8 @@ void HideHourglass();
 int NetConnect(const char *name);
 int NetDisconnect();
 int QueryNetwork();
+void WiFiPower(int on); /* включение/выключение радиомодуля Wi-Fi */
+int NetMgrPing(void);   /* keep-alive Wi-Fi, FW >= 5.8 */
 
 /* Панель/полноэкранный режим (inkview.h 612) */
 typedef enum {

@@ -40,6 +40,21 @@
 #define AT_CAINFO AT_APP_DIR "/ca-cert.pem"
 #define DEFAULT_TIMEOUT 120
 
+/* Keep-alive Wi-Fi перед каждым запросом (DRY: одна точка вызова).
+ * Прошивка PocketBook рвёт соединение по таймауту неактивности задачи;
+ * KOReader (device.lua, keepWifiAlive) пингует NetMgrPing() каждые 30 с.
+ * QueryNetwork() возвращает битовую маску: подключённость —
+ * NET_CONNECTED = 0x0F00 (как NetworkMgr:isWifiOn в KOReader);
+ * при выключенном Wi-Fi пинговать нечего — молча пропускаем.
+ * Обе функции есть в inkview с FW 5.8 (наша U632.6.11 — ок). */
+extern int QueryNetwork(void);
+extern int NetMgrPing(void);
+static void wifi_keepalive(void)
+{
+    if ((QueryNetwork() & 0x0F00) != 0)
+        NetMgrPing();
+}
+
 typedef struct {
     char *data;
     size_t size;
@@ -193,6 +208,7 @@ int l_http_request(lua_State *L)
     luaL_checktype(L, 3, LUA_TTABLE);
 
     ensure_curl_global();
+    wifi_keepalive(); /* не дать прошивке порвать Wi-Fi до/во время запроса */
 
     curl = curl_easy_init();
     if (!curl) return finish_err(L, NULL, NULL, &body_buf, "curl_easy_init failed");
