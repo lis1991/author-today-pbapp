@@ -41,6 +41,15 @@ typedef struct ifont_s {
 
 typedef int (*iv_handler)(int type, int par1, int par2);
 
+/* Минимальный ibitmap (реальный — см. inkview.h 612) */
+typedef struct ibitmap_s {
+    unsigned short width;
+    unsigned short height;
+    unsigned short depth;
+    unsigned short scanline;
+    unsigned char data[];
+} ibitmap;
+
 /* Минимальный taskinfo (в реальном SDK полей больше — см. inkview.h) */
 typedef struct subtaskinfo_s {
     int id;
@@ -59,7 +68,7 @@ typedef struct taskinfo_s {
     int fbshmsize;
     int mainpid;
     char *appname;
-    void *icon;
+    ibitmap *icon;
     subtaskinfo *subtasks;
 } taskinfo;
 
@@ -138,6 +147,13 @@ int get_keylock();
 char *GetDeviceModel();
 char *GetSoftwareVersion();
 taskinfo *GetTaskInfo(int task);
+
+/* Задачи/иконка (inkview.h 612) */
+int GetTaskList(int *list, int size);
+int SetActiveTask(int task, int subtask);
+int SetTaskParameters(int task, const char *appname, const char *name,
+                      ibitmap *icon, unsigned int flags);
+ibitmap *LoadBitmap(const char *filename);
 
 #ifdef __cplusplus
 }

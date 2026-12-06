@@ -60,6 +60,10 @@ void logmarkf(const char *fmt, ...);
 #ifndef AT_DEFAULT_DATA_DIR
 #define AT_DEFAULT_DATA_DIR "/mnt/ext1/author_today_sync"
 #endif
+/* Каталог приложения (файл icon.bmp ищется здесь); задаёт -DAT_APP_DIR=... */
+#ifndef AT_APP_DIR
+#define AT_APP_DIR "/mnt/ext1/applications/atsync"
+#endif
 #define AT_LOG_NAME "at_sync.log"
 
 static lua_State *G_L = NULL;
@@ -383,6 +387,26 @@ static void log_task_state(const char *when)
              ti ? ti->nsubtasks : -1);
 }
 
+/* Дамп ВСЕХ задач системы с именами: сопоставив task gid из лога (укравший
+ * фокус был 1512) с appname, узнаем, какой процесс забирает ввод. */
+static void log_tasks(const char *when)
+{
+    int list[32];
+    int atask = -1, asub = -1;
+    int n = GetTaskList(list, 32);
+
+    GetActiveTask(&atask, &asub);
+    logmarkf("TASKLIST [%s] n=%d active=%d/%d", when, n, atask, asub);
+    for (int i = 0; i < n && i < 32; i++) {
+        taskinfo *ti = GetTaskInfo(list[i]);
+        logmarkf("TASKLIST [%s] task=%d appname=%s flags=0x%08x nsub=%d",
+                 when, list[i],
+                 (ti && ti->appname) ? ti->appname : "?",
+                 ti ? ti->flags : 0,
+                 ti ? ti->nsubtasks : -1);
+    }
+}
+
 /* Экран ошибки загрузки Lua средствами чистого inkview: приложение в этом
  * состоянии всё равно не работает — покажем текст ошибки вместо пустого
  * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
@@ -424,6 +448,28 @@ static int handler(int type, int par1, int par2)
         iv_fullscreen();
         SetPanelType(PANEL_DISABLED);
         log_task_state("init");
+        /* Мы стартуем активными (лаунчер ставит TASK_MAKEACTIVE=0x80), но по
+         * логу 2026-12-06 после FSCHANGED+скана контента (EVT_SCANSTOPPED)
+         * активной становится другая задача — и весь ввод уходит ей. Явно
+         * запрашиваем фокус обратно и дампим список задач для сопоставления. */
+        log_tasks("init");
+        logmarkf("SetActiveTask(init)=%d", SetActiveTask(GetCurrentTask(), 0));
+        /* Иконка задачи (список задач/переключатель). LoadBitmap понимает
+         * 8-бит BMP; файл кладётся сборкой в applications/atsync/icon.bmp. */
+        {
+            ibitmap *ic = LoadBitmap(AT_APP_DIR "/icon.bmp");
+            if (ic) {
+                taskinfo *ti2 = GetTaskInfo(GetCurrentTask());
+                int tp = SetTaskParameters(GetCurrentTask(),
+                                           (ti2 && ti2->appname) ? ti2->appname : NULL,
+                                           "Author.Today Sync", ic,
+                                           ti2 ? ti2->flags : 0);
+                logmarkf("ICON: %dx%dx%d SetTaskParameters=%d",
+                         ic->width, ic->height, ic->depth, tp);
+            } else {
+                logmark("ICON: LoadBitmap(icon.bmp) failed — идём без иконки");
+            }
+        }
         mkdirs(getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
         exec_dir_of(G_exec_dir, sizeof(G_exec_dir));
         G_L = luaL_newstate();
@@ -517,10 +563,18 @@ static int handler(int type, int par1, int par2)
         break;
     case EVT_FOREGROUND:
         log_task_state("foreground");
+        /* Фокус дали — подстраховка: явно просим ещё раз. */
+        logmarkf("SetActiveTask(foreground)=%d", SetActiveTask(GetCurrentTask(), 0));
         lua_event(type, par1, par2);
         break;
     case EVT_BACKGROUND:
         log_task_state("background");
+        /* Кто забрал фокус: дамп всех задач с appname — gid из лога (1512)
+         * сопоставим с именем процесса и поймём, куда уходит ввод. */
+        log_tasks("background");
+        /* Попытка вернуть фокус. Если система отнимет снова — в логе
+         * появится чередование BACKGROUND/FOREGROUND, это тоже данные. */
+        logmarkf("SetActiveTask(background)=%d", SetActiveTask(GetCurrentTask(), 0));
         lua_event(type, par1, par2);
         break;
     case EVT_HIDE:
