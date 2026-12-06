@@ -31,6 +31,12 @@ local AuthorToday = require("main")
 
 local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 
+-- Таблица модуля. ОБЯЗАТЕЛЬНО до первого «function app.*» (0011): без неё
+-- индексация global 'app' роняла ЗАГРУЗКУ app.lua на устройстве
+-- («attempt to index global 'app' (a nil value)»), а return app возвращал
+-- nil. Смоук теперь грузит настоящий app.lua — это покрытие.
+local app = {}
+
 local plugin = nil
 local home_rows = nil
 

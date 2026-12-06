@@ -875,7 +875,12 @@ static int handler(int type, int par1, int par2)
             /* Прокинуть EVT_INIT в Lua. Ошибки on_event ловит pcall:
              * LUA ERROR в журнал atsync.log + текст на экране (0005). */
             lua_event(type, par1, par2);
-            logmark("EVT_INIT: app.on_event(21) done");
+            /* «done» пишем только по-честному: при сломанном bootstrap
+             * on_event пропущен, и лог выше это уже сказал (0011). */
+            if (G_bootstrap_error)
+                logmark("EVT_INIT: on_event(21) пропущен — bootstrap сломан (см. выше)");
+            else
+                logmark("EVT_INIT: app.on_event(21) done");
         } else {
             logmark("EVT_INIT: luaL_newstate() FAILED");
         }
