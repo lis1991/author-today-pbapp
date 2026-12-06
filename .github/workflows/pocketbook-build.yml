@@ -68,6 +68,15 @@
 #   timeout-minutes: 25, у apt-фолбэков шага "Install zip if missing" —
 #   сетевые таймауты Acquire::*.
 #
+# v5 — фикс линковки C-хоста: undefined reference to clock_gettime
+#   (из libcurl.a/timeval.o и libmbedcrypto.a/platform_util.o). Тулчейн
+#   softfp собран на glibc 2.9 (koreader-base/Makefile.defs:
+#   TARGET=pocketbook -> GLIBC_VERSION_MAX = 2.5; комментарий рядом:
+#   "otherwise glibc 2.9 fails to build"). В glibc < 2.17 clock_gettime
+#   живёт в librt, а не в libc (перенос в libc — только с 2.17), поэтому в
+#   строку линковки добавлен -lrt. Для hardfloat-тулчейна с современным
+#   glibc это безвредный пустой стаб, один линк на обе цели.
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -318,15 +327,18 @@ jobs:
           # Линкуемся со статическими LuaJIT, curl, mbedTLS, zlib и стабом
           # libinkview.so: в бинаре останется DT_NEEDED libinkview.so — его
           # даст прошивка. Статические библиотеки ДО бинарей зависимостей.
-          # -Wl,-z,noexecstack — требование прошивок 6.11.1480+ (см. platform/
-          # pocketbook/koreader.app в KOReader).
+          # -lrt обязателен: glibc 2.9 тулчейна softfp экспортирует
+          # clock_gettime из librt (в libc — только с glibc 2.17); без него
+          # undefined reference из libcurl.a и libmbedcrypto.a. librt.so.1
+          # есть в любой glibc-прошивке. -Wl,-z,noexecstack — требование
+          # прошивок 6.11.1480+ (см. platform/pocketbook/koreader.app).
           "$CC" $TCFLAGS -o "build/${APP}.app" build/*.o \
             luajit/src/libluajit.a \
             3rdparty/lib/libcurl.a \
             3rdparty/lib/libmbedtls.a 3rdparty/lib/libmbedx509.a \
             3rdparty/lib/libmbedcrypto.a 3rdparty/lib/libz.a \
             -L "inkview/${INKVIEW_VER}" -linkview \
-            -ldl -lm -lpthread \
+            -ldl -lm -lpthread -lrt \
             -Wl,-z,noexecstack
           if [ "${{ steps.inp.outputs.strip }}" = "true" ]; then
             "${TC_BIN}/${CHOST}-strip" --strip-unneeded "build/${APP}.app"
