@@ -29,7 +29,7 @@ PocketBook прошивка
         │     libs/libkoreader-lfs → host.fs_* (dir/attributes/mkdir/rmdir)
         ├── koshim/              ← UI-слой KOReader поверх host.* (новое, 0007):
         │     UIManager (стек виджетов), Menu (пагинация), InfoMessage,
-        │     ConfirmBox, InputDialog (клавиатура — этап 3), Trapper
+        │     ConfirmBox, InputDialog (клавиатура — системная OpenKeyboard), Trapper
         │     (корутины), NetworkMgr, Dispatcher, gettext, device,
         │     readerui (книгу открывает системная читалка: host.open_book
         │     = inkview OpenBook, dlsym с откатом — как iv_sleep)

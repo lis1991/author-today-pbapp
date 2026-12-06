@@ -1,30 +1,50 @@
---[[ koshim/inputdialog.lua — InputDialog: ЭТАП 2 (каркас без клавиатуры).
+--[[ koshim/inputdialog.lua — InputDialog: ЭТАП 3 (системная клавиатура).
 
 main.lua строит диалог полями title/description/input/input_hint/buttons
-и вызывает dialog:getInputText() + dialog:onShowKeyboard(). Пока:
+и вызывает dialog:getInputText() + dialog:onShowKeyboard():
   - диалог рисует заголовок, описание и ТЕКУЩЕЕ значение;
   - кнопки из buttons[1] рисуются в нижней полосе и РАБОТАЮТ
-    («Отмена» закрывает; «Сохранить» вернёт неизменённый ввод);
-  - onShowKeyboard() честно сообщает, что экранной клавиатуры ещё нет
-    (системная клавиатура inkview OpenKeyboard — этап 3). ]]
+    («Отмена» закрывает; «Сохранить» вернёт ввод);
+  - onShowKeyboard() открывает СИСТЕМНУЮ клавиатуру PocketBook:
+    host.open_keyboard = inkview OpenKeyboard (сигнатура сверена по
+    PBSDK/include/inkview.h; dlsym с откатом, как iv_sleep/OpenBook).
+    Результат приходит колбэком -> self.input обновляется, диалог
+    перерисовывается. text_type == "password" -> KBD_PASSWORD (0x100).
+    Тап по полю значения открывает клавиатуру повторно.
+  - клавиатуры на прошивке нет (dlsym мимо) -> честное сообщение,
+    «Сохранить» вернёт прежнее значение. ]]
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
 
 local InputDialog = oop.extend(nil, {})
 
+-- Константы flags из inkview.h (те же имена с KBD_); передаются хосту как есть.
+local KBD_PASSWORD = 0x100
+local KB_MAXLEN = 512 -- URL/токены/пути влезают с запасом; хост режет до 4096
+
 function InputDialog:getInputText()
     return self.input
 end
 
 function InputDialog:onShowKeyboard()
-    local InfoMessage = require("koshim.infomessage")
-    self._uim:show(InfoMessage:new{
-        text = "Ввод текста с экранной клавиатуры будет добавлен "
-            .. "в следующем обновлении.\n\n"
-            .. "Сейчас диалог можно закрыть «Отмена».",
-        timeout = 6,
-    })
+    local flags = (self.text_type == "password") and KBD_PASSWORD or 0
+    local opened = false
+    if host.open_keyboard then
+        opened = host.open_keyboard(tostring(self.title or "Ввод"),
+            tostring(self.input or ""), KB_MAXLEN, flags, function(text)
+                self.input = text
+                self:paint() -- диалог под клавиатурой: показать новое значение
+            end)
+    end
+    if not opened then
+        local InfoMessage = require("koshim.infomessage")
+        self._uim:show(InfoMessage:new{
+            text = "Клавиатура недоступна на этой прошивке.\n\n"
+                .. "Диалог можно закрыть «Отмена».",
+            timeout = 6,
+        })
+    end
 end
 
 function InputDialog:paint()
@@ -35,7 +55,7 @@ function InputDialog:paint()
     body[#body + 1] = ""
     body[#body + 1] = "Значение: " .. tostring(self.input or "")
     body[#body + 1] = ""
-    body[#body + 1] = "(экранная клавиатура будет добавлена позже)"
+    body[#body + 1] = "(тап — ввести с клавиатуры)"
     local y0 = ui.H() - ui.FOOTER_H
     host.draw_text(ui.MARGIN, ui.HEADER_H + ui.MARGIN, ui.W() - 2 * ui.MARGIN,
         y0 - ui.HEADER_H - 2 * ui.MARGIN, table.concat(body, "\n"),
@@ -71,6 +91,8 @@ function InputDialog:handle_tap(x, y)
         end
         return true
     end
+    -- тап по полю значения (body): открыть клавиатуру повторно
+    self:onShowKeyboard()
     return true
 end
 

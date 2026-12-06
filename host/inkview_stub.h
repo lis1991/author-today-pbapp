@@ -40,6 +40,9 @@ typedef struct ifont_s {
 } ifont;
 
 typedef int (*iv_handler)(int type, int par1, int par2);
+/* Обработчик системной клавиатуры (реальный — inkview.h 479:
+ * OpenKeyboard дергается через dlsym, для desktop-check хватает типа). */
+typedef void (*iv_keyboardhandler)(char *text);
 
 /* Минимальный ibitmap (реальный — см. inkview.h 612) */
 typedef struct ibitmap_s {

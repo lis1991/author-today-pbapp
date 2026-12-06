@@ -422,6 +422,77 @@ static int l_open_book(lua_State *L)
     return 1;
 }
 
+/* host.open_keyboard(title, text, maxlen, flags, callback) -> boolean.
+ * inkview.h (сверено по PBSDK/include/inkview.h, SDK 5.x):
+ *   typedef void (*iv_keyboardhandler)(char *text);
+ *   void OpenKeyboard(const char *title, char *buffer, int maxlen,
+ *                     int flags, iv_keyboardhandler hproc);
+ * flags — константы KBD_* из inkview.h (KBD_NORMAL=0, KBD_URL=7,
+ * KBD_PASSWORD=0x100). dlsym как у iv_sleep/OpenBook: символа нет -> false,
+ * и koshim-InputDialog остаётся на честном сообщении. Системная клавиатура
+ * рисует поверх нас и сама перекачивает события; результат приходит в
+ * статический C-обработчик, который доставляет его в Lua-колбэк
+ * (lua_pcall: ошибка колбэка не должна разматывать цикл прошивки;
+ * перерисовать диалог — забота колбэка). Буфер статический и переживает
+ * вызов: прошивка пишет ответ В НЕГО и передаёт его же в обработчик.
+ * Повторный open_keyboard до срабатывания обработчика заменяет и буфер,
+ * и колбэк (сняв старую ссылку). */
+static char s_kb_buf[4097];
+static lua_State *s_kb_L = NULL;
+static int s_kb_ref = LUA_NOREF;
+
+static void kb_handler(char *text)
+{
+    if (!s_kb_L || s_kb_ref == LUA_NOREF) return;
+    lua_rawgeti(s_kb_L, LUA_REGISTRYINDEX, s_kb_ref);
+    luaL_unref(s_kb_L, LUA_REGISTRYINDEX, s_kb_ref);
+    s_kb_ref = LUA_NOREF;
+    lua_pushstring(s_kb_L, text ? text : "");
+    if (lua_pcall(s_kb_L, 1, 0, 0) != 0) {
+        c_log("open_keyboard: колбэк упал: %s", lua_tostring(s_kb_L, -1));
+        lua_pop(s_kb_L, 1);
+    }
+}
+
+static int l_open_keyboard(lua_State *L)
+{
+    static void (*p_open_keyboard)(const char *, char *, int, int,
+                                   iv_keyboardhandler) = NULL;
+    static int resolved = 0;
+    const char *title = luaL_checkstring(L, 1);
+    const char *text = luaL_checkstring(L, 2);
+    int maxlen = (int)luaL_checkinteger(L, 3);
+    int flags = (int)luaL_checkinteger(L, 4);
+
+    luaL_checktype(L, 5, LUA_TFUNCTION);
+    if (maxlen < 1) maxlen = 1;
+    if (maxlen > (int)sizeof(s_kb_buf) - 1) maxlen = (int)sizeof(s_kb_buf) - 1;
+
+    if (!resolved) {
+        resolved = 1;
+        p_open_keyboard = (void (*)(const char *, char *, int, int,
+                                    iv_keyboardhandler))
+            dlsym(RTLD_DEFAULT, "OpenKeyboard");
+        logmarkf("OpenKeyboard: %s", p_open_keyboard
+            ? "dlsym ok — ввод текста системной клавиатурой"
+            : "нет в libinkview — экранный ввод недоступен");
+    }
+    if (!p_open_keyboard) { lua_pushboolean(L, 0); return 1; }
+
+    snprintf(s_kb_buf, sizeof(s_kb_buf), "%s", text);
+    /* одноразовый колбэк: заменить незавершённый, если был */
+    if (s_kb_ref != LUA_NOREF) luaL_unref(L, LUA_REGISTRYINDEX, s_kb_ref);
+    lua_pushvalue(L, 5);
+    s_kb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    s_kb_L = L;
+
+    p_open_keyboard(title, s_kb_buf, maxlen, flags, kb_handler);
+    c_log("OpenKeyboard: открыта системная клавиатура (flags=0x%x, len<=%d)",
+          flags, maxlen);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 /* host.data_dir() -> string, host.exec_dir() -> string */
 static int l_data_dir(lua_State *L)
 {
@@ -753,6 +824,7 @@ static int handler(int type, int par1, int par2)
                     { "time",          l_time },
                     { "quit",          l_quit },
                     { "open_book",     l_open_book },
+                    { "open_keyboard", l_open_keyboard },
                     { "data_dir",      l_data_dir },
                     { "exec_dir",      l_exec_dir },
                     { "log",           l_log },
