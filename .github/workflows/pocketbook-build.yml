@@ -152,6 +152,20 @@
 #   (DRAW: host.update); set_font пробует запасные имена и при провале
 #   дампит /ebrmain/fonts в crash.log (FONTS:).
 #
+# v13 — КОРЕНЬ ВСЕХ ПРОБЛЕМ НАЙДЕН (лог PB632, сеанс 2001): в логе нет ни
+#   FONT:, ни DRAW:, ни LUA ERROR — Lua-обработчики не выполнялись ВООБЩЕ.
+#   Причина: EVT_INIT делал luaL_dostring("require('app')"), а app.lua
+#   объявляет local app = {} ... return app — глобали 'app' нет, и
+#   lua_event() на lua_getglobal("app") получал nil и МОЛЧА выходил.
+#   Приложение-невидимка с самого первого дня: ни set_font, ни draw, ни
+#   ошибок; смок-тест не ловил, т.к. сам держал модуль локально. Фикс:
+#   luaL_dostring("app = require('app')") + в lua_event() fallback на
+#   package.loaded.app и warning в crash.log. Доказано на LuaJIT: после
+#   пина глобали on_event(21/23) зовут set_font и update(full).
+#   Попутно подтверждено (2001): тап по иконке при запущенном процессе =
+#   SUBTASKCLOSE + запуск нового (иконка всегда холодный старт);
+#   карточка в переключателе задач = реактивация существующего (95+FOREGROUND).
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
