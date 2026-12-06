@@ -132,6 +132,7 @@ static size_t header_cb(void *src, size_t sz, size_t nm, void *ud)
     size_t n = sz * nm;
     const char *line = (const char *)src;
     const char *colon;
+    const char *vp;
     char name[128];
     char value[16384];
     size_t name_len, i, cp;
@@ -150,9 +151,18 @@ static size_t header_cb(void *src, size_t sz, size_t nm, void *ud)
     for (i = 0; i < name_len; i++) name[i] = (char)tolower((unsigned char)line[i]);
     name[name_len] = 0;
 
-    cp = n - name_len - 1;
+    /* Значение: пропускаем пробелы/табы после двоеточия — контракт LuaSec
+     * (паттерн "([^:]+):%s*(.*)"). Раньше location из 301 приходил как
+     * " /u/..." с ведущим пробелом: плагин не распознавал относительный
+     * путь (проверка sub(1,1)=="/"), домен не приставлялся, и curl звали
+     * с URL без хоста — rc=3 «URL rejected» (лог 2026-12-06 19:35:
+     * библиотека не грузилась после успешного входа по кукам). */
+    vp = colon + 1;
+    while (vp < line + n && (*vp == ' ' || *vp == '\t')) vp++;
+
+    cp = (size_t)(line + n - vp);
     if (cp >= sizeof(value)) cp = sizeof(value) - 1;
-    memcpy(value, colon + 1, cp);
+    memcpy(value, vp, cp);
     value[cp] = 0;
     rstrip(value);
 
