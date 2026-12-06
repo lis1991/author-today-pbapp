@@ -50,6 +50,10 @@
 /* HTTP-биндинг из http.c (curl) */
 int l_http_request(lua_State *L);
 
+/* Аварийный журнал запуска (crashlog.c): /mnt/ext1/atsync-crash.log */
+void crashlog_install(void);
+void logmark(const char *msg);
+
 /* Каталог данных по умолчанию (первый ext-раздел у PocketBook).
  * Можно переопределить env-переменной AT_DATA_DIR или -DAT_DEFAULT_DATA_DIR=... */
 #ifndef AT_DEFAULT_DATA_DIR
@@ -141,6 +145,7 @@ static int l_set_font(lua_State *L)
     int size = (int)luaL_checkinteger(L, 2);
     if (G_font) CloseFont(G_font);
     G_font = OpenFont((char *)name, size, 1);
+    c_log("set_font('%s', %d) -> %s", name, size, G_font ? "ok" : "FAILED");
     if (!G_font) luaL_error(L, "host.set_font: не удалось открыть шрифт '%s'", name);
     return 0;
 }
@@ -336,6 +341,7 @@ static int handler(int type, int par1, int par2)
 {
     switch (type) {
     case EVT_INIT:
+        logmark("EVT_INIT: enter");
         mkdirs(getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
         exec_dir_of(G_exec_dir, sizeof(G_exec_dir));
         G_L = luaL_newstate();
@@ -390,18 +396,33 @@ static int handler(int type, int par1, int par2)
                 lua_setfield(G_L, -3, "path");
             }
             lua_pop(G_L, 2); /* старый path-строка + package */
+            logmark("EVT_INIT: LuaJIT state + libs + host lib ok");
             if (luaL_dostring(G_L, "require('app')") != 0) {
                 c_log("Lua bootstrap failed: %s", lua_tostring(G_L, -1));
                 lua_pop(G_L, 1);
+                logmark("EVT_INIT: require('app') FAILED (подробности в at_sync.log)");
+            } else {
+                logmark("EVT_INIT: require('app') ok");
             }
+            /* Прокинуть EVT_INIT в Lua (раньше НЕ вызывалось: ui.init() не
+             * выполнялся, шрифт не ставился, EVT_SHOW уходил в luaL_error
+             * "шрифт не задан" — пустой экран). Ошибки ловит pcall. */
+            lua_event(type, par1, par2);
+            logmark("EVT_INIT: app.on_event(21) done");
+        } else {
+            logmark("EVT_INIT: luaL_newstate() FAILED");
         }
         break;
     case EVT_EXIT:
+        logmark("EVT_EXIT: -> app.on_event, closing Lua");
         lua_event(type, par1, par2);
         if (G_L) { lua_close(G_L); G_L = NULL; }
         if (G_font) { CloseFont(G_font); G_font = NULL; }
         break;
     case EVT_SHOW:
+        logmark("EVT_SHOW: -> app.on_event");
+        lua_event(type, par1, par2);
+        break;
     case EVT_HIDE:
     case EVT_KEYPRESS:
     case EVT_KEYRELEASE:
@@ -420,6 +441,13 @@ static int handler(int type, int par1, int par2)
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    /* Диагностика "Crash" на устройстве: вехи старта + сигнальные
+     * обработчики -> /mnt/ext1/atsync-crash.log (см. crashlog.c).
+     * Файла нет вовсе = бинарь не дошёл до main() (ошибка загрузки). */
+    logmark("main: enter");
+    crashlog_install();
+    logmark("main: crash handlers installed, calling InkViewMain");
     InkViewMain(handler);
+    logmark("main: InkViewMain returned");
     return 0;
 }
