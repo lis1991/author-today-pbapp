@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <curl/curl.h>
 #include <lua.h>
@@ -40,9 +41,33 @@
 #define AT_CAINFO AT_APP_DIR "/ca-cert.pem"
 #define DEFAULT_TIMEOUT 120
 
-/* Keep-alive Wi-Fi перед каждым запросом (DRY: одна точка вызова).
- * Прошивка PocketBook рвёт соединение по таймауту неактивности задачи;
- * KOReader (device.lua, keepWifiAlive) пингует NetMgrPing() каждые 30 с.
+/* Общий журнал приложения (crashlog.c): <папка данных>/atsync.log.
+ * Транспортные ошибки curl дублируем в него СРАЗУ — раньше сообщение
+ * curl возвращалось в Lua, но performRequest плагина его терял, и на
+ * устройстве причина была невидима (лог 2026-12-06 19:19: третий запрос
+ * подряд падал мгновенно с общим «Сеть недоступна или сервер не отвечает»). */
+extern const char *crashlog_path(void);
+
+static void http_journal(const char *url, CURLcode rc, const char *detail)
+{
+    FILE *f = fopen(crashlog_path(), "a");
+    char stamp[32];
+    time_t now = time(NULL);
+    if (!f) return;
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    fprintf(f, "%s HTTP curl error: %s rc=%d (%s)\n", stamp,
+            url ? url : "?", (int)rc, detail ? detail : "");
+    fclose(f);
+}
+
+/* Keep-alive Wi-Fi (DRY: одна точка вызова). Прошивка PocketBook рвёт
+ * соединение по таймауту неактивности задачи; KOReader (device.lua,
+ * keepWifiAlive) пингует NetMgrPing() каждые 30 с — той же частоты и
+ * придерживаемся. РАНЬШЕ пинговали перед КАЖДЫМ запросом: при быстрой
+ * серии запросов (у нас пауза между ними ~1 с) третий NetMgrPing подряд
+ * совпадал с третьим запросом, который на устройстве детерминированно
+ * падал мгновенно (лог 2026-12-06 19:19) — быстрый долбёж пингами
+ * подозрителен, поэтому троттлим до одного пинга в 25 с.
  * QueryNetwork() возвращает битовую маску: подключённость —
  * NET_CONNECTED = 0x0F00 (как NetworkMgr:isWifiOn в KOReader);
  * при выключенном Wi-Fi пинговать нечего — молча пропускаем.
@@ -51,8 +76,12 @@ extern int QueryNetwork(void);
 extern int NetMgrPing(void);
 static void wifi_keepalive(void)
 {
-    if ((QueryNetwork() & 0x0F00) != 0)
-        NetMgrPing();
+    static time_t last_ping = 0;
+    time_t now = time(NULL);
+    if ((QueryNetwork() & 0x0F00) == 0) return;
+    if (last_ping != 0 && now - last_ping < 25) return;
+    NetMgrPing();
+    last_ping = now;
 }
 
 typedef struct {
@@ -220,6 +249,12 @@ int l_http_request(lua_State *L)
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout > 0 ? timeout : DEFAULT_TIMEOUT);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    /* Не подхватывать env-прокси прошивки (http_proxy/https_proxy/all_proxy):
+     * libcurl читает их по умолчанию, а на PocketBook локальный прокси
+     * прошивки может умирать между запросами — тогда запросы падают
+     * мгновенно и детерминированно. LuaSec (плагин KOReader) env-прокси
+     * тоже не использует — отключаем для одинакового поведения. */
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");
     /* gzip/deflate: curl сам распакует, Lua видит уже распакованное тело */
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
 
@@ -267,6 +302,7 @@ int l_http_request(lua_State *L)
         char msg[512];
         snprintf(msg, sizeof(msg), "curl: %s%s", errbuf[0] ? errbuf : curl_easy_strerror(rc),
                  rc == CURLE_OPERATION_TIMEDOUT ? " (timeout)" : "");
+        http_journal(url, rc, errbuf[0] ? errbuf : curl_easy_strerror(rc));
         return finish_err(L, curl, req_hdrs, &body_buf, msg);
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);

@@ -53,13 +53,23 @@ local function shim_ssl_https(host)
             body = table.concat(chunks)
         end
 
+        -- Диагностика в общий журнал: без этих строк транспортная ошибка
+        -- (curl) видна на устройстве только как «Сеть недоступна или сервер
+        -- не отвечает» — performRequest из плагина сообщение curl теряет
+        -- (лог 2026-12-06 19:19: третий запрос подряд падал мгновенно).
+        host.log("HTTP", req.method or "GET", req.url)
+
         local status, resp_headers, resp_body =
             host.http_request(req.url, req.method or "GET",
                 flatten_headers(req.headers), body, state.total)
 
         if not status then
+            -- resp_headers здесь — сообщение об ошибке curl из host.http_request
+            host.log("HTTP FAIL:", req.url, "->", tostring(resp_headers or "network error"))
             return nil, resp_headers or "network error", nil
         end
+
+        host.log("HTTP <-", status, "(" .. tostring(resp_body and #resp_body or 0) .. " b)")
 
         if req.sink and resp_body and #resp_body > 0 then
             -- отдаём тело кусками, как приходит из сети
