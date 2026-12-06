@@ -36,7 +36,7 @@ local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 
 local app = {}
 local state = {
-    screen = "home",      -- home | list | message | connecting
+    screen = "home",      -- home | list | message | connecting | loading
     message = nil,        -- { title, text }
     rows = nil,           -- хит-зоны строк списка (ui.list)
     footer = nil,         -- хит-зоны кнопок футера (ui.footer_bar)
@@ -44,6 +44,8 @@ local state = {
     user = nil,           -- { name, login }
     busy = false,
     connecting = false,
+    load_count = 0,       -- HTTP-запросов с начала загрузки (для экрана loading)
+    load_status = nil,    -- строка статуса на экране loading
 }
 
 -- ------------------------------------------------------------------
@@ -103,11 +105,41 @@ local function draw_connecting()
     host.update("full")
 end
 
+--[[ Экран долгой загрузки библиотеки. Статус в шапке обновляет хук
+at_http_progress (шим ssl.https зовёт его перед каждым HTTP-запросом):
+у большой библиотеки загрузка идёт полторы-две минуты (30+ страниц,
+между запросами пауза ≥1 с) — без живого статуса экран выглядит
+зависшим, и задачу убивает либо прошивка, либо нетерпеливый тап
+(лог 2026-12-06 19:49: процесс умер молча посреди загрузки).
+Первый показ — full-обновление, дальше partial (без мигания e-ink). ]]
+local function draw_loading()
+    ui.clear()
+    ui.header("Загрузка библиотеки", state.load_status or "подготовка…")
+    ui.text("Загружаю библиотеку прямо с сайта: вкладки "
+        .. "«читаю», «сохранено», «прочитано» — по страницам.\n\n"
+        .. "У большой библиотеки это занимает до двух-трёх минут. "
+        .. "Строка статуса в шапке обновляется по мере загрузки.\n\n"
+        .. "Пока загрузка идёт, экран на тапы не отвечает.")
+    state.rows = nil
+    state.footer = ui.footer_bar(nil, state.load_status or "")
+    host.update(state.load_count > 0 and "partial" or "full")
+end
+
+-- Хук из шима ssl.https (перед каждым HTTP-запросом): двигаем статус.
+function _G.at_http_progress(url)
+    state.load_count = state.load_count + 1
+    local path = (tostring(url or ""):gsub("^https?://[^/]+/", ""))
+    if #path > 48 then path = path:sub(1, 45) .. "…" end
+    state.load_status = string.format("запрос %d: %s", state.load_count, path)
+    if state.screen == "loading" then draw_loading() end
+end
+
 local function draw()
     if state.screen == "home" then draw_home()
     elseif state.screen == "list" then draw_list()
     elseif state.screen == "message" then draw_message()
     elseif state.screen == "connecting" then draw_connecting()
+    elseif state.screen == "loading" then draw_loading()
     else draw_home() end
 end
 
@@ -156,6 +188,13 @@ local function auth_error_message(auth)
 end
 
 local function fetch_library()
+    -- Экран прогресса ДО блокирующей загрузки: getUserLibraryFromWeb на
+    -- большой библиотеке идёт до пары минут. Статус двигает хук
+    -- at_http_progress из шима ssl.https (каждый HTTP-запрос).
+    state.load_count = 0
+    state.load_status = "подготовка…"
+    state.screen = "loading"
+    draw()
     host.hourglass(true)
     local ok, err = pcall(function()
         local auth = Client:ensureAuth()

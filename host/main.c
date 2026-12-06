@@ -25,6 +25,7 @@
  *
  * Сборка: см. Makefile (кросс-компиляция GCC из PocketBook SDK).
  */
+#define _GNU_SOURCE /* RTLD_DEFAULT для dlsym(iv_sleep) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <errno.h>
+#include <dlfcn.h>
 #include <libgen.h>
 #include <resolv.h> /* res_init(): перечитать /etc/resolv.conf после коннекта */
 
@@ -87,6 +89,20 @@ static const char *G_bootstrap_error = NULL;
  * при следующей попытке отрисовки (лог 2026-12-06, сеанс 1647). */
 static char G_lua_errbuf[512] = {0};
 static const char *G_lua_error = NULL;
+
+/* Ре-entrancy-защита. Долгие Lua-операции (загрузка большой библиотеки —
+ * 30+ HTTP-запросов с паузой ≥1 с, до пары минут) выполняются ВНУТРИ
+ * одного события inkview: стек Lua занят, цикл событий стоит. Прошивка
+ * считает такую задачу зависшей (taskmgr_visualizer рисует «hang») и в
+ * итоге убивает процесс БЕЗ EVT_EXIT — лог 2026-12-06 19:49: приложение
+ * умерло молча посреди загрузки библиотеки. Поэтому host.sleep во время
+ * таких операций перекачивает события через iv_sleep (см. pump_sleep),
+ * а перекачанные события НЕЛЬЗЯ доставлять в Lua повторно — глотаем их
+ * здесь (EXIT запоминаем и отрабатываем сразу после возврата). */
+static int G_lua_busy = 0;     /* Lua сейчас выполняет событие */
+static int G_exit_pending = 0; /* EVT_EXIT пришёл, пока Lua был занят */
+
+static int handler(int type, int par1, int par2);
 
 /* ------------------------------------------------------------------ */
 /* Утилиты                                                            */
@@ -330,13 +346,43 @@ static int l_net_status(lua_State *L) { (void)L; lua_pushinteger(L, QueryNetwork
  * не разорвала соединение по таймауту неактивности задачи. */
 static int l_net_ping(lua_State *L) { (void)L; lua_pushinteger(L, NetMgrPing()); return 1; }
 
-/* host.sleep(seconds) — пауза между запросами (плагин ждёт request_delay) */
+/* host.sleep(seconds) — пауза между запросами (плагин ждёт request_delay).
+ * Спим порциями по 100 мс через iv_sleep: он ВНУТРИ перекачивает события
+ * inkview, так что долгая Lua-операция (загрузка библиотеки, ~1.5–2 мин на
+ * 30+ запросов) больше не держит цикл событий глухо — прошивка не считает
+ * задачу зависшей (лог 2026-12-06 19:49: процесс умер молча посреди
+ * загрузки, без EVT_EXIT), а часики ShowHourglass начинают крутиться.
+ * iv_sleep берём через dlsym: если на какой-то прошивке его нет, динамический
+ * линк сломал бы сам запуск — тогда остаёмся на прежнем nanosleep (просто
+ * без прокачки; факт решения виден в журнале строкой «iv_sleep: …»). */
+static void pump_sleep(long us)
+{
+    static void (*p_iv_sleep)(unsigned int) = NULL;
+    static int resolved = 0;
+
+    if (!resolved) {
+        resolved = 1;
+        p_iv_sleep = (void (*)(unsigned int))dlsym(RTLD_DEFAULT, "iv_sleep");
+        logmarkf("iv_sleep: %s", p_iv_sleep ? "dlsym ok — паузы перекачивают события"
+                                            : "нет в libinkview — nanosleep без прокачки");
+    }
+    if (p_iv_sleep) {
+        p_iv_sleep((unsigned int)us);
+    } else {
+        struct timespec ts = { us / 1000000L, (us % 1000000L) * 1000L };
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    }
+}
+
 static int l_sleep(lua_State *L)
 {
     double s = luaL_checknumber(L, 1);
-    long ns = (long)(s * 1e9);
-    struct timespec ts = { ns / 1000000000L, ns % 1000000000L };
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    long us = (long)(s * 1e6);
+    while (us > 0) {
+        long chunk = us > 100000 ? 100000 : us; /* порция 100 мс */
+        pump_sleep(chunk);
+        us -= chunk;
+    }
     return 0;
 }
 /* host.time() -> int (os.time доступен, но держим единый источник с логами) */
@@ -472,6 +518,7 @@ static void lua_event(int type, int par1, int par2)
     lua_pushinteger(G_L, type);
     lua_pushinteger(G_L, par1);
     lua_pushinteger(G_L, par2);
+    G_lua_busy = 1; /* перекачанные из pump_sleep события глотает handler() */
     if (lua_pcall(G_L, 3, 0, 0) != 0) {
         const char *err = lua_tostring(G_L, -1);
         snprintf(G_lua_errbuf, sizeof(G_lua_errbuf), "Ошибка Lua on_event(%d):\n%s",
@@ -481,6 +528,14 @@ static void lua_event(int type, int par1, int par2)
         lua_pop(G_L, 1);
     }
     lua_pop(G_L, 1); /* app */
+    G_lua_busy = 0;
+    /* EXIT, пришедший во время долгой операции, отрабатываем сразу после
+     * возврата текущего события — штатным путём через handler(). */
+    if (G_exit_pending && type != EVT_EXIT) {
+        G_exit_pending = 0;
+        logmark("EVT_EXIT: отложенный (пришёл во время долгой Lua-операции)");
+        handler(EVT_EXIT, 0, 0);
+    }
 }
 
 /* Диагностика "тапы не доходят": состояние задачи и ввода. Все функции —
@@ -583,9 +638,22 @@ static int debug_enabled(void)
  * не нужен: приложение работает по одиночным тапам и клавишам). */
 static int handler(int type, int par1, int par2)
 {
+    /* Ре-вход из pump_sleep (iv_sleep перекачал события, пока Lua выполнял
+     * долгую операцию): Lua повторно звать НЕЛЬЗЯ — стек занят. Ввод и
+     * служебные события глотаем; EXIT запоминаем — отработает lua_event()
+     * сразу после возврата текущего события. */
+    if (G_lua_busy) {
+        if (type == EVT_EXIT) G_exit_pending = 1;
+        if (debug_enabled()) {
+            char *evname = iv_evttype(type);
+            logmarkf("EVT type=%d (%s) par1=%d par2=%d ПРОПУЩЕН: Lua занят (exit_pending=%d)",
+                     type, evname ? evname : "?", par1, par2, G_exit_pending);
+        }
+        return 0;
+    }
     /* Поток событий (POINTER и MTSYNC — сотни строк за сессию) — только в
      * режиме отладки; по умолчанию жизненный цикл виден по меткам ниже
-     * (EVT_INIT/EVT_SHOW/FOREGROUND/BACKGROUND/EVT_EXIT + FONT/DRAW/LUA). */
+     * (EVT_INIT/EVT_SHOW/FOREGROUND/BACKGROUND/EXIT + FONT/DRAW/LUA). */
     if (debug_enabled()) {
         char *evname = iv_evttype(type);
         logmarkf("EVT type=%d (%s) par1=%d par2=%d", type, evname ? evname : "?", par1, par2);

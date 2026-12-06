@@ -59,6 +59,11 @@ local function shim_ssl_https(host)
         -- (лог 2026-12-06 19:19: третий запрос подряд падал мгновенно).
         host.log("HTTP", req.method or "GET", req.url)
 
+        -- Прогресс на экран загрузки (хук ставит app.lua, см. draw_loading):
+        -- большая библиотека — 30+ запросов на пару минут, и без обновления
+        -- статуса экран выглядит зависшим (лог 2026-12-06 19:49).
+        if _G.at_http_progress then pcall(_G.at_http_progress, req.url) end
+
         local status, resp_headers, resp_body =
             host.http_request(req.url, req.method or "GET",
                 flatten_headers(req.headers), body, state.total)
