@@ -520,14 +520,33 @@ static void draw_bootstrap_error(const char *err)
     FullUpdate();
 }
 
+/* Режим отладки: файл <data_dir>/debug (по умолчанию
+ * /mnt/ext1/author_today_sync/debug) существует — в atsync-crash.log пишется
+ * ПОЛНЫЙ поток (каждое событие, дампы списков задач). Файла нет — только
+ * жизненный цикл и диагностика: main/INIT/SHOW/FOREGROUND/BACKGROUND/EXIT,
+ * FONT:, DRAW:, LUA ERROR, crash-backtrace. Флаг проверяется один раз. */
+static int debug_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/debug",
+                 getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
+        v = access(path, F_OK) == 0 ? 1 : 0;
+        logmarkf("DEBUG mode: %s (флаг: %s)", v ? "ON" : "off", path);
+    }
+    return v;
+}
+
 /* Обработчик событий inkview. par1/par2 для тапа — координаты x/y (контракт
  * классических событий EVT_POINTERDOWN/UP из SDK; multi-touch (GetTouchInfoI)
  * не нужен: приложение работает по одиночным тапам и клавишам). */
 static int handler(int type, int par1, int par2)
 {
-    /* ОТЛАДКА (убрать после диагностики): каждое событие — строка в
-     * atsync-crash.log; iv_evttype() из libinkview даёт имя события. */
-    {
+    /* Поток событий (POINTER и MTSYNC — сотни строк за сессию) — только в
+     * режиме отладки; по умолчанию жизненный цикл виден по меткам ниже
+     * (EVT_INIT/EVT_SHOW/FOREGROUND/BACKGROUND/EVT_EXIT + FONT/DRAW/LUA). */
+    if (debug_enabled()) {
         char *evname = iv_evttype(type);
         logmarkf("EVT type=%d (%s) par1=%d par2=%d", type, evname ? evname : "?", par1, par2);
     }
@@ -545,7 +564,7 @@ static int handler(int type, int par1, int par2)
          * логу 2026-12-06 после FSCHANGED+скана контента (EVT_SCANSTOPPED)
          * активной становится другая задача — и весь ввод уходит ей. Явно
          * запрашиваем фокус обратно и дампим список задач для сопоставления. */
-        log_tasks("init");
+        if (debug_enabled()) log_tasks("init");
         logmarkf("SetActiveTask(init)=%d", SetActiveTask(GetCurrentTask(), 0));
         /* Иконка задачи (список задач/переключатель): сначала icon.bmp рядом
          * с бинарем (пакуется workflow — заодно диагностика упаковки), при
@@ -674,7 +693,7 @@ static int handler(int type, int par1, int par2)
          * EVT_SHOW приходит один раз за жизнь процесса, поэтому после
          * реактивации никто не рисовал — белый экран с «мёртвыми» тапами.
          * Лечим: шлём в Lua повторный EVT_SHOW — app.on_event(23) = draw(). */
-        log_task_state("foreground");
+        if (debug_enabled()) log_task_state("foreground");
         G_lua_error = NULL;
         lua_event(type, par1, par2);
         lua_event(23, 0, 0);
@@ -690,8 +709,10 @@ static int handler(int type, int par1, int par2)
          * 1-18): повторный тап по иконке на этой прошивке НЕ активирует
          * существующий процесс, а закрывает его (SUBTASKCLOSE) и запускает
          * заново — состояние между сессиями надо хранить на диске. */
-        log_task_state("background");
-        log_tasks("background");
+        if (debug_enabled()) {
+            log_task_state("background");
+            log_tasks("background");
+        }
         lua_event(type, par1, par2);
         break;
     case EVT_HIDE:
