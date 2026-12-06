@@ -4,17 +4,17 @@
 #
 # Куда положить:  .github/workflows/pocketbook-build.yml
 # Как запустить:  вкладка Actions -> "PocketBook build (manual)" -> Run workflow
+#                 (а также автоматически при пуше изменений ЭТОГО файла)
 # Результат:      артефакт ZIP. Распаковать в КОРЕНЬ накопителя читалки:
 #                 появится applications/<APP>.app и applications/<APP>/ (Lua-код).
 #
-# Ожидаемая структура репозитория (менять под себя):
+# Ожидаемая структура репозитория:
 #   host/*.c, host/*.h  — C-хост: InkViewMain(handler) + встроенная LuaJIT VM
 #                         (биндинги inkview/curl через FFI или lua_pushcfunction)
-#   lua/                — Lua-код приложения: ваша копия кода плагина
-#                         author_today.koplugin с шимами (AuthorTodayClient.lua
-#                         -> HTTP-биндинг, main.lua -> inkview-UI, без
-#                         зависимостей от KOReader). Workflow НЕ тянет плагин
-#                         с GitHub — вы вендорите его в lua/.
+#   lua/                — Lua-код приложения (вендоренный код плагина + шимы)
+#   ca-cert.pem         — ОПЦИОНАЛЬНО: CA-бандл для HTTPS; копируется в пакет
+#                         рядом с приложением (его ищет host/http.c). Если нет —
+#                         http.c работает в MVP-режиме без проверки цепочки.
 #
 # Каждое значение ниже взято из работающих конфигов KOReader (не выдумано):
 #   - docker-образ:  koreader/.ci/build_jobs.yml, job "pocketbook"
@@ -32,10 +32,18 @@
 #   - структура ZIP: koreader/make/pocketbook.mk (applications/ в корне)
 #   - проверка ARM:  koreader/make/pocketbook.mk (file ... | grep ARM)
 #
+# v2 — сеть: host/http.c требует libcurl (заголовок curl/curl.h в образе
+# koreader/kopb ОТСУТСТВУЕТ для ARM-цели), поэтому добавлен шаг кросс-сборки
+# статических zlib 1.3.1 + mbedTLS 3.5.2 + curl 8.6.0 под тулчейн PocketBook.
+# Рецепт проверен: curl-config --ssl-backends -> mbedTLS, curl -> zlib=yes.
+# zlib обязателен: http.c ставит CURLOPT_ACCEPT_ENCODING — без zlib curl не
+# сможет распаковать gzip-ответ сервера. mbedTLS выбран как лёгкий TLS-бекенд
+# (OpenSSL для ARM не собираем). curl 8.6.0: с ним НЕЛЬЗЯ совмещать
+# --without-ssl и --with-mbedtls (configure возвращает ошибку).
+#
 # Осознанные отличия от KOReader:
-#   - LuaJIT собирается ванильный, без патчей KOReader (makefile-tweaks,
-#     table.pack, ffi.libc): Lua-код плагина совместим с LuaJIT 5.1 как есть.
-#     Патчи при необходимости: koreader-base/thirdparty/luajit/*.patch
+#   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
+#     совместим с LuaJIT 5.1 как есть.
 #   - хедер SDK 6.12 обратная совместимость: используйте только функции,
 #     доступные в целевой прошивке; при проблемах на старых устройствах
 #     поменяйте INKVIEW_VER на 610/611 (каталоги есть в pocketbook-inkview).
@@ -62,12 +70,18 @@ on:
         type: boolean
         required: false
         default: true
+  # Автозапуск при пуше правок этого workflow — чтобы доводить CI без
+  # ручного клика (на push inputs пустые -> softfp, strip=true).
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/pocketbook-build.yml'
 
 jobs:
   build:
-    name: atsync (${{ inputs.target }})
+    name: atsync
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     container:
       image: koreader/kopb:6.0.0-22.04
       options: --user root
@@ -87,6 +101,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve inputs (fallback для автозапуска по push)
+        id: inp
+        run: |
+          target="${{ inputs.target }}"
+          strip="${{ inputs.strip }}"
+          echo "target=${target:-softfp}" >> "$GITHUB_OUTPUT"
+          echo "strip=${strip:-true}"  >> "$GITHUB_OUTPUT"
+
       - name: Precheck repo layout
         run: |
           set -e
@@ -99,12 +121,15 @@ jobs:
         run: |
           command -v zip >/dev/null 2>&1 \
             || { apt-get update -qq && apt-get install -y -qq zip; }
+          # Нужен для скачивания релизного тарбола curl ниже.
+          command -v curl >/dev/null 2>&1 \
+            || { apt-get update -qq && apt-get install -y -qq curl; }
 
       - name: Resolve toolchain (softfp / hardfloat)
         id: tc
         run: |
           set -e
-          case "${{ inputs.target }}" in
+          case "${{ steps.inp.outputs.target }}" in
             softfp)
               # koreader-base/Makefile.defs: TARGET=pocketbook
               chost=arm-pocketbook-linux-gnueabi
@@ -116,7 +141,7 @@ jobs:
               chost=arm-pocketbookhf-linux-gnueabihf
               cflags="-march=armv8.2-a -mfloat-abi=hard -mthumb -mcpu=cortex-a55"
               ;;
-            *) echo "::error::Неизвестный target: ${{ inputs.target }}"; exit 1 ;;
+            *) echo "::error::Неизвестный target: ${{ steps.inp.outputs.target }}"; exit 1 ;;
           esac
           TC_BIN="/opt/x-tools/${chost}/bin"
           test -x "${TC_BIN}/${chost}-gcc" \
@@ -165,6 +190,60 @@ jobs:
           git checkout -q FETCH_HEAD
           ls "${INKVIEW_VER}/inkview.h" "${INKVIEW_VER}/libinkview.so"
 
+      - name: Build zlib + mbedTLS + curl (ARM, static)
+        env:
+          CHOST: ${{ steps.tc.outputs.chost }}
+          TCFLAGS: ${{ steps.tc.outputs.cflags }}
+        run: |
+          set -e
+          TC_BIN="/opt/x-tools/${CHOST}/bin"
+          export PATH="${TC_BIN}:${PATH}"
+          CROSS="${TC_BIN}/${CHOST}-"
+          PREFIX="$PWD/3rdparty"
+          mkdir -p "${PREFIX}/include" "${PREFIX}/lib"
+
+          # ---- zlib (статическая; нужна для CURLOPT_ACCEPT_ENCODING в http.c) ----
+          git clone -q --depth 1 -b v1.3.1 https://github.com/madler/zlib.git zlib-src
+          ( cd zlib-src \
+            && CC="${CROSS}gcc" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" LD="${CROSS}ld" \
+               CFLAGS="-O2 $TCFLAGS" \
+               ./configure --static --prefix="$PREFIX" \
+            && make -j"$(nproc)" && make install )
+          test -f "${PREFIX}/lib/libz.a"
+
+          # ---- mbedTLS 3.5.2 (TLS-бекенд curl, статическая) ----
+          git clone -q --depth 1 -b v3.5.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls-src
+          ( cd mbedtls-src && make -j"$(nproc)" lib \
+              CC="${CROSS}gcc" AR="${CROSS}ar" ARFLAGS=rc RANLIB="${CROSS}ranlib" \
+              CFLAGS="-O2 $TCFLAGS -Iinclude" )
+          cp -r mbedtls-src/include/mbedtls mbedtls-src/include/psa "${PREFIX}/include/"
+          cp mbedtls-src/library/libmbedtls.a mbedtls-src/library/libmbedx509.a \
+             mbedtls-src/library/libmbedcrypto.a "${PREFIX}/lib/"
+
+          # ---- curl 8.6.0 (релизный тарбол: в нём готовый configure) ----
+          curl -fsSL -o curl.tgz \
+            "https://github.com/curl/curl/releases/download/curl-8_6_0/curl-8.6.0.tar.gz"
+          tar xzf curl.tgz
+          ( cd curl-8.6.0 && ./configure \
+              --host="${CHOST}" \
+              --prefix="$PREFIX" \
+              --with-mbedtls="$PREFIX" \
+              --with-zlib="$PREFIX" \
+              --without-libpsl --without-libidn2 --without-nghttp2 \
+              --without-brotli --without-zstd --without-librtmp --without-libssh2 \
+              --without-gssapi --disable-ldap --disable-ldaps --disable-manual \
+              --disable-shared --enable-static \
+              CC="${CROSS}gcc" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" \
+              CFLAGS="-O2 $TCFLAGS" \
+              CPPFLAGS="-I${PREFIX}/include" \
+              LDFLAGS="-L${PREFIX}/lib" \
+            && make -j"$(nproc)" && make install )
+          test -f "${PREFIX}/lib/libcurl.a"
+          # curl-config — host-скрипт: проверяем, что TLS-бекенд именно mbedTLS.
+          "${PREFIX}/bin/curl-config" --ssl-backends | grep -qi mbedtls \
+            || { echo "::error::curl собран не с mbedTLS"; exit 1; }
+          echo "--- Собрано: $(ls "${PREFIX}/lib")"
+
       - name: Build C host
         env:
           CHOST: ${{ steps.tc.outputs.chost }}
@@ -173,21 +252,32 @@ jobs:
           set -e
           TC_BIN="/opt/x-tools/${CHOST}/bin"
           CC="${TC_BIN}/${CHOST}-gcc"
-          CFLAGS_ALL="-O2 $TCFLAGS -I luajit/src -I inkview/${INKVIEW_VER}"
+          # AT_APP_DIR — каталог приложения на устройстве: туда же кладётся
+          # ca-cert.pem, путь которого http.c подставляет в CURLOPT_CAINFO.
+          CFLAGS_ALL="-O2 $TCFLAGS \
+            -I luajit/src \
+            -I inkview/${INKVIEW_VER} \
+            -I 3rdparty/include \
+            -DAT_APP_DIR=\"/mnt/ext1/applications/${APP}\" \
+            -DAT_DEFAULT_DATA_DIR=\"/mnt/ext1/${APP}\""
           mkdir -p build
           for f in host/*.c; do
             "$CC" $CFLAGS_ALL -c "$f" -o "build/$(basename "${f%.c}").o"
           done
-          # Линкуемся со статической LuaJIT и стабом libinkview.so:
-          # в бинаре останется DT_NEEDED libinkview.so — его даст прошивка.
+          # Линкуемся со статическими LuaJIT, curl, mbedTLS, zlib и стабом
+          # libinkview.so: в бинаре останется DT_NEEDED libinkview.so — его
+          # даст прошивка. Статические библиотеки ДО бинарей зависимостей.
           # -Wl,-z,noexecstack — требование прошивок 6.11.1480+ (см. platform/
           # pocketbook/koreader.app в KOReader).
           "$CC" $TCFLAGS -o "build/${APP}.app" build/*.o \
             luajit/src/libluajit.a \
+            3rdparty/lib/libcurl.a \
+            3rdparty/lib/libmbedtls.a 3rdparty/lib/libmbedx509.a \
+            3rdparty/lib/libmbedcrypto.a 3rdparty/lib/libz.a \
             -L "inkview/${INKVIEW_VER}" -linkview \
-            -ldl -lm \
+            -ldl -lm -lpthread \
             -Wl,-z,noexecstack
-          if [ "${{ inputs.strip }}" = "true" ]; then
+          if [ "${{ steps.inp.outputs.strip }}" = "true" ]; then
             "${TC_BIN}/${CHOST}-strip" --strip-unneeded "build/${APP}.app"
           fi
 
@@ -202,8 +292,15 @@ jobs:
           "$RE" -d "build/${APP}.app" | grep NEEDED
           "$RE" -d "build/${APP}.app" | grep -q libinkview \
             || { echo "::error::Нет зависимости libinkview.so"; exit 1; }
+          # curl/mbedTLS/zlib обязаны войти в бинарь статически.
+          if "$RE" -d "build/${APP}.app" | grep -qE 'NEEDED.*lib(curl|mbed|z)\.so'; then
+            echo "::error::curl/mbedTLS/zlib попали в NEEDED — ожидали статическую линковку"
+            exit 1
+          fi
 
       - name: Package ZIP (applications/ в корне, как в KOReader)
+        env:
+          TARGET: ${{ steps.inp.outputs.target }}
         run: |
           set -e
           mkdir -p "stage/applications/${APP}"
@@ -211,14 +308,20 @@ jobs:
           # Lua-код рядом с бинарем; C-хост должен находить его через
           # /proc/self/exe (каталог applications/<APP>/ рядом с .app).
           cp -a lua/. "stage/applications/${APP}/"
+          # CA-бандл для HTTPS (его ищет host/http.c по AT_APP_DIR).
+          if [ -f ca-cert.pem ]; then
+            cp ca-cert.pem "stage/applications/${APP}/"
+          else
+            echo "::warning::Нет ca-cert.pem в корне репо — HTTPS будет работать без проверки цепочки (MVP-режим http.c)"
+          fi
           SHORT_SHA="${GITHUB_SHA::7}"
           mkdir -p dist
-          ( cd stage && zip -qr "../dist/${APP}-pb-${SHORT_SHA}-${{ inputs.target }}.zip" applications )
+          ( cd stage && zip -qr "../dist/${APP}-pb-${SHORT_SHA}-${TARGET}.zip" applications )
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP }}-pocketbook-${{ inputs.target }}
+          name: ${{ env.APP }}-pocketbook-${{ steps.inp.outputs.target }}
           path: dist/*
           if-no-files-found: error
