@@ -43,6 +43,11 @@
 
 #include <dirent.h>
 
+/* Встроенная иконка задачи (favicon author.today, 4-bit ibitmap).
+ * Иконка больше не зависит от наличия icon.bmp рядом с бинарем:
+ * на устройстве (PB632, 2026-12-06) LoadBitmap(icon.bmp) вернул NULL. */
+#include "icon_bitmap.h"
+
 #include <lua.h>
 #include <lualib.h>
 #include <lauxlib.h>
@@ -407,6 +412,21 @@ static void log_tasks(const char *when)
     }
 }
 
+/* Собрать ibitmap из встроенного массива (icon_bitmap.h). Формат как у
+ * системных иконок прошивки: 4 бита/пиксель, scanline 64 байта. */
+static ibitmap *embedded_icon(void)
+{
+    static unsigned char buf[sizeof(ibitmap) + sizeof(atsync_icon_data)];
+    ibitmap *bm = (ibitmap *)buf;
+
+    bm->width = AT_ICON_W;
+    bm->height = AT_ICON_H;
+    bm->depth = AT_ICON_DEPTH;
+    bm->scanline = AT_ICON_SCANLINE;
+    memcpy(buf + sizeof(ibitmap), atsync_icon_data, sizeof(atsync_icon_data));
+    return bm;
+}
+
 /* Экран ошибки загрузки Lua средствами чистого inkview: приложение в этом
  * состоянии всё равно не работает — покажем текст ошибки вместо пустого
  * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
@@ -454,20 +474,24 @@ static int handler(int type, int par1, int par2)
          * запрашиваем фокус обратно и дампим список задач для сопоставления. */
         log_tasks("init");
         logmarkf("SetActiveTask(init)=%d", SetActiveTask(GetCurrentTask(), 0));
-        /* Иконка задачи (список задач/переключатель). LoadBitmap понимает
-         * 8-бит BMP; файл кладётся сборкой в applications/atsync/icon.bmp. */
+        /* Иконка задачи (список задач/переключатель): сначала icon.bmp рядом
+         * с бинарем (пакуется workflow — заодно диагностика упаковки), при
+         * неудаче — встроенный в бинарь массив (гарантированный вариант). */
         {
             ibitmap *ic = LoadBitmap(AT_APP_DIR "/icon.bmp");
-            if (ic) {
+            const char *src = "icon.bmp";
+            if (!ic) {
+                ic = embedded_icon();
+                src = "embedded";
+            }
+            {
                 taskinfo *ti2 = GetTaskInfo(GetCurrentTask());
                 int tp = SetTaskParameters(GetCurrentTask(),
                                            (ti2 && ti2->appname) ? ti2->appname : NULL,
                                            "Author.Today Sync", ic,
                                            ti2 ? ti2->flags : 0);
-                logmarkf("ICON: %dx%dx%d SetTaskParameters=%d",
-                         ic->width, ic->height, ic->depth, tp);
-            } else {
-                logmark("ICON: LoadBitmap(icon.bmp) failed — идём без иконки");
+                logmarkf("ICON: %dx%dx%d из %s, SetTaskParameters=%d",
+                         ic->width, ic->height, ic->depth, src, tp);
             }
         }
         mkdirs(getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
@@ -568,13 +592,16 @@ static int handler(int type, int par1, int par2)
         lua_event(type, par1, par2);
         break;
     case EVT_BACKGROUND:
+        /* Home-кнопка/переключение задач: уходим в фон БЕЗ борьбы. В патче
+         * 0002 мы пытались вернуть фокус здесь — получился ping-pong с
+         * bookshelf/taskmgr: они не успевают дорисовать домашний экран
+         * (белый экран, ввод заблокирован; лог 2026-12-06, сеанс 2565).
+         * Фокус запрашиваем только при старте (EVT_INIT) и когда его
+         * вернули нам (EVT_FOREGROUND). Повторный тап по иконке приложения
+         * активирует существующий процесс (OpenTask: "make active
+         * existing process of specified exe if exist"). */
         log_task_state("background");
-        /* Кто забрал фокус: дамп всех задач с appname — gid из лога (1512)
-         * сопоставим с именем процесса и поймём, куда уходит ввод. */
         log_tasks("background");
-        /* Попытка вернуть фокус. Если система отнимет снова — в логе
-         * появится чередование BACKGROUND/FOREGROUND, это тоже данные. */
-        logmarkf("SetActiveTask(background)=%d", SetActiveTask(GetCurrentTask(), 0));
         lua_event(type, par1, par2);
         break;
     case EVT_HIDE:
