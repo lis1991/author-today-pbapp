@@ -41,6 +41,22 @@
 # (OpenSSL для ARM не собираем). curl 8.6.0: с ним НЕЛЬЗЯ совмещать
 # --without-ssl и --with-mbedtls (configure возвращает ошибку).
 #
+# v3 — фикс падения на шаге 11 (сборка mbedTLS):
+#   1. 'CLOCK_BOOTTIME undeclared' в platform_util.c: mbedtls_ms_time()
+#      использует GNU-расширение glibc, скрытое без _GNU_SOURCE (кросс-gcc
+#      его не определяет), а на glibc < 2.16 идентификатора нет вовсе —
+#      добавлены -D_GNU_SOURCE и -DCLOCK_BOOTTIME=7 (значение kernel ABI,
+#      безвредное переопределение при совпадении с заголовком).
+#   2. 'No module named jsonschema': в git-клоне mbedtls generated-файлы
+#      psa_crypto_driver_wrappers* отсутствуют, их генерирует
+#      scripts/generate_driver_wrappers.py, которому нужны Python-модули
+#      jsonschema и jinja2 — ставятся из apt (python3-jsonschema,
+#      python3-jinja2; API jsonschema.validate стабилен с 2.x).
+#   Рецепт проверен локально: make lib с теми же CFLAGS собирает все три .a,
+#   генератор отрабатывает при наличии модулей; curl-config 8.6.0
+#   --ssl-backends существует и печатает "mbedTLS" (проверено в исходнике
+#   curl-config.in + m4/curl-mbedtls.m4, ssl_msg="mbedTLS").
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -213,9 +229,18 @@ jobs:
 
           # ---- mbedTLS 3.5.2 (TLS-бекенд curl, статическая) ----
           git clone -q --depth 1 -b v3.5.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls-src
+          # В git-клоне mbedtls нет сгенерированных psa_crypto_driver_wrappers*:
+          # их создаёт scripts/generate_driver_wrappers.py, которому нужны
+          # Python-модули jsonschema и jinja2 — в образе koreader/kopb их нет.
+          apt-get update -qq && apt-get install -y -qq \
+            python3-jsonschema python3-jinja2 >/dev/null
+          # Кросс-glibc не экспортирует GNU-часть time.h: mbedtls_ms_time()
+          # использует CLOCK_BOOTTIME, скрытый без _GNU_SOURCE (а на glibc
+          # < 2.16 его нет вовсе). Даём и _GNU_SOURCE, и значение из kernel
+          # ABI (7): при совпадении с заголовком это безвредное переопределение.
           ( cd mbedtls-src && make -j"$(nproc)" lib \
               CC="${CROSS}gcc" AR="${CROSS}ar" ARFLAGS=rc RANLIB="${CROSS}ranlib" \
-              CFLAGS="-O2 $TCFLAGS -Iinclude" )
+              CFLAGS="-O2 $TCFLAGS -D_GNU_SOURCE -DCLOCK_BOOTTIME=7 -Iinclude" )
           cp -r mbedtls-src/include/mbedtls mbedtls-src/include/psa "${PREFIX}/include/"
           cp mbedtls-src/library/libmbedtls.a mbedtls-src/library/libmbedx509.a \
              mbedtls-src/library/libmbedcrypto.a "${PREFIX}/lib/"
@@ -239,7 +264,8 @@ jobs:
               LDFLAGS="-L${PREFIX}/lib" \
             && make -j"$(nproc)" && make install )
           test -f "${PREFIX}/lib/libcurl.a"
-          # curl-config — host-скрипт: проверяем, что TLS-бекенд именно mbedTLS.
+          # curl-config — host-скрипт: проверяем, что TLS-бекенд именно mbedTLS
+          # (в 8.6.0 --ssl-backends печатает "mbedTLS": ssl_msg из m4-макроса).
           "${PREFIX}/bin/curl-config" --ssl-backends | grep -qi mbedtls \
             || { echo "::error::curl собран не с mbedTLS"; exit 1; }
           echo "--- Собрано: $(ls "${PREFIX}/lib")"
