@@ -1,0 +1,425 @@
+/*
+ * main.c — автономное приложение "Author.Today Sync" для PocketBook.
+ *
+ * Архитектура (уровень 2 из сравнения): нативный inkview-хост со встроенной
+ * LuaJIT VM. Вся логика синхронизации — Lua-модули плагина author_today.koplugin
+ * без изменений (lua/ATUtils.lua, lua/AuthorTodayClient.lua, ...). Хост только:
+ *   1) создаёт LuaJIT state и выставляет package.path на каталог lua/ рядом с собой;
+ *   2) регистрирует C-модуль "host" (экран/сеть/файлы/HTTP — см. http.c);
+ *   3) гоняет события inkview в Lua-колбэк app.on_event(type, par1, par2).
+ *
+ * Все сигнатуры inkview сверены с SDK-заголовком
+ * pocketbook/SDK_6.3.0 (ветка 6.5), SDK-B288/.../include/inkview.h:
+ *   typedef int (*iv_handler)(int type, int par1, int par2);
+ *   void InkViewMain(iv_handler h);  void CloseApp();
+ *   int ScreenWidth(); int ScreenHeight(); void ClearScreen();
+ *   void FillArea(int x, int y, int w, int h, int color);
+ *   void InvertArea(int x, int y, int w, int h);
+ *   ifont *OpenFont(const char *name, int size, int aa); void CloseFont(ifont *f);
+ *   void SetFont(const ifont *font, int color);
+ *   char *DrawTextRect(int x, int y, int w, int h, const char *s, int flags);
+ *   int TextRectHeight(int width, const char *s, int flags);
+ *   void FullUpdate(); void PartialUpdate(int x, int y, int w, int h);
+ *   void ShowHourglass(); void HideHourglass();
+ *   int NetConnect(const char *name); int NetDisconnect(); int QueryNetwork();
+ *
+ * Сборка: см. Makefile (кросс-компиляция GCC из PocketBook SDK).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <errno.h>
+#include <libgen.h>
+
+#ifdef AT_HOST_DESKTOP
+#include "inkview_stub.h" /* только для gcc -fsyntax-only на ПК, на устройстве не используется */
+#else
+#include <inkview.h>
+#endif
+
+#include <dirent.h>
+
+#include <lua.h>
+#include <lualib.h>
+#include <lauxlib.h>
+
+/* HTTP-биндинг из http.c (curl) */
+int l_http_request(lua_State *L);
+
+/* Каталог данных по умолчанию (первый ext-раздел у PocketBook).
+ * Можно переопределить env-переменной AT_DATA_DIR или -DAT_DEFAULT_DATA_DIR=... */
+#ifndef AT_DEFAULT_DATA_DIR
+#define AT_DEFAULT_DATA_DIR "/mnt/ext1/author_today_sync"
+#endif
+#define AT_LOG_NAME "at_sync.log"
+
+static lua_State *G_L = NULL;
+static ifont *G_font = NULL;
+static char G_exec_dir[1024] = {0};
+
+/* ------------------------------------------------------------------ */
+/* Утилиты                                                            */
+/* ------------------------------------------------------------------ */
+
+static void c_log(const char *fmt, ...)
+{
+    FILE *f;
+    char path[1200];
+    va_list ap;
+    time_t now = time(NULL);
+    char stamp[32];
+
+    snprintf(path, sizeof(path), "%s/%s", getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR, AT_LOG_NAME);
+    f = fopen(path, "a");
+    if (!f) return;
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    fprintf(f, "%s ", stamp);
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+static void mkdirs(const char *path)
+{
+    char buf[1200];
+    char *p;
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(buf, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(buf, 0755);
+}
+
+static void exec_dir_of(char *out, size_t n)
+{
+    ssize_t len = readlink("/proc/self/exe", out, n - 1);
+    if (len <= 0) { out[0] = '.'; out[1] = 0; return; }
+    out[len] = 0;
+    dirname(out); /* dirname() мутирует буфер на месте */
+}
+
+/* ------------------------------------------------------------------ */
+/* C-модуль "host": экран, сеть, файлы, время                          */
+/* (HTTP — в http.c)                                                   */
+/* ------------------------------------------------------------------ */
+
+/* host.screen_width() -> int */
+static int l_screen_width(lua_State *L) { lua_pushinteger(L, ScreenWidth()); return 1; }
+/* host.screen_height() -> int */
+static int l_screen_height(lua_State *L) { lua_pushinteger(L, ScreenHeight()); return 1; }
+/* host.clear_screen() */
+static int l_clear_screen(lua_State *L) { (void)L; ClearScreen(); return 0; }
+/* host.fill_area(x, y, w, h, color) */
+static int l_fill_area(lua_State *L)
+{
+    FillArea((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+             (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+             (int)luaL_checkinteger(L, 5));
+    return 0;
+}
+/* host.invert_area(x, y, w, h) */
+static int l_invert_area(lua_State *L)
+{
+    InvertArea((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+               (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4));
+    return 0;
+}
+/* host.set_font(name, size) — aa=1 (сглаживание), как в стандартных примерах SDK */
+static int l_set_font(lua_State *L)
+{
+    const char *name = luaL_checkstring(L, 1);
+    int size = (int)luaL_checkinteger(L, 2);
+    if (G_font) CloseFont(G_font);
+    G_font = OpenFont((char *)name, size, 1);
+    if (!G_font) luaL_error(L, "host.set_font: не удалось открыть шрифт '%s'", name);
+    return 0;
+}
+/* host.font_height() -> int (поле ifont.height) */
+static int l_font_height(lua_State *L)
+{
+    lua_pushinteger(L, G_font ? G_font->height : 20);
+    return 1;
+}
+/* host.draw_text(x, y, w, h, text, flags, color) */
+static int l_draw_text(lua_State *L)
+{
+    int x = (int)luaL_checkinteger(L, 1);
+    int y = (int)luaL_checkinteger(L, 2);
+    int w = (int)luaL_checkinteger(L, 3);
+    int h = (int)luaL_checkinteger(L, 4);
+    const char *s = luaL_checkstring(L, 5);
+    int flags = (int)luaL_optinteger(L, 6, 1 /*ALIGN_LEFT*/);
+    int color = (int)luaL_optinteger(L, 7, 0x000000 /*BLACK*/);
+    if (!G_font) return luaL_error(L, "host.draw_text: шрифт не задан (set_font)");
+    SetFont(G_font, color);
+    DrawTextRect(x, y, w, h, (char *)s, flags);
+    return 0;
+}
+/* host.text_height(w, text, flags) -> int */
+static int l_text_height(lua_State *L)
+{
+    int w = (int)luaL_checkinteger(L, 1);
+    const char *s = luaL_checkstring(L, 2);
+    int flags = (int)luaL_optinteger(L, 3, 1);
+    lua_pushinteger(L, TextRectHeight(w, s, flags));
+    return 1;
+}
+/* host.update(mode) — mode: "full" | "partial" | "hq" */
+static int l_update(lua_State *L)
+{
+    const char *mode = luaL_optstring(L, 1, "full");
+    if (strcmp(mode, "partial") == 0)
+        PartialUpdate(0, 0, ScreenWidth(), ScreenHeight());
+    else if (strcmp(mode, "hq") == 0)
+        FullUpdateHQ();
+    else
+        FullUpdate();
+    return 0;
+}
+/* host.hourglass(on) */
+static int l_hourglass(lua_State *L)
+{
+    if (lua_toboolean(L, 1)) ShowHourglass(); else HideHourglass();
+    return 0;
+}
+/* host.update_done() — дождаться завершения перерисовки */
+static int l_update_done(lua_State *L) { (void)L; WaitForUpdateComplete(); return 0; }
+
+/* host.net_connect() -> int; появление сети приходит событием on_net(true) */
+static int l_net_connect(lua_State *L) { (void)L; lua_pushinteger(L, NetConnect(NULL)); return 1; }
+/* host.net_disconnect() -> int */
+static int l_net_disconnect(lua_State *L) { (void)L; lua_pushinteger(L, NetDisconnect()); return 1; }
+/* host.net_status() -> int (NET_OK / NET_CONNECTED / ...) */
+static int l_net_status(lua_State *L) { (void)L; lua_pushinteger(L, QueryNetwork()); return 1; }
+
+/* host.sleep(seconds) — пауза между запросами (плагин ждёт request_delay) */
+static int l_sleep(lua_State *L)
+{
+    double s = luaL_checknumber(L, 1);
+    long ns = (long)(s * 1e9);
+    struct timespec ts = { ns / 1000000000L, ns % 1000000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    return 0;
+}
+/* host.time() -> int (os.time доступен, но держим единый источник с логами) */
+static int l_time(lua_State *L) { lua_pushinteger(L, (lua_Integer)time(NULL)); return 1; }
+
+/* host.quit() — закрыть приложение */
+static int l_quit(lua_State *L) { (void)L; CloseApp(); return 0; }
+
+/* host.data_dir() -> string, host.exec_dir() -> string */
+static int l_data_dir(lua_State *L)
+{
+    const char *d = getenv("AT_DATA_DIR");
+    lua_pushstring(L, d ? d : AT_DEFAULT_DATA_DIR);
+    return 1;
+}
+static int l_exec_dir(lua_State *L) { lua_pushstring(L, G_exec_dir); return 1; }
+
+/* host.log(...) — строка в at_sync.log */
+static int l_log(lua_State *L)
+{
+    int n = lua_gettop(L), i;
+    char buf[2048];
+    size_t used = 0;
+    for (i = 1; i <= n && used < sizeof(buf) - 1; i++) {
+        const char *s;
+        if (lua_type(L, i) == LUA_TSTRING || lua_type(L, i) == LUA_TNUMBER) {
+            s = lua_tostring(L, i);
+        } else {
+            /* tostring(x) из Lua (в LuaJIT/5.1 нет luaL_tolstring) */
+            lua_getglobal(L, "tostring");
+            lua_pushvalue(L, i);
+            lua_call(L, 1, 1);
+            s = lua_tostring(L, -1);
+            lua_pop(L, 1);
+        }
+        if (s) used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s", i > 1 ? " " : "", s);
+    }
+    c_log("%s", buf);
+    return 0;
+}
+
+/* ---------------------------- файлы ------------------------------- */
+
+/* host.fs_list(dir) -> { name, ... } (без "." и "..", отсортировано) */
+static int l_fs_list(lua_State *L)
+{
+    const char *dir = luaL_checkstring(L, 1);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    lua_Integer n = 0;
+    if (!d) { lua_newtable(L); return 1; }
+    lua_newtable(L);
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        lua_pushstring(L, e->d_name);
+        lua_rawseti(L, -2, ++n);
+    }
+    closedir(d);
+    return 1;
+}
+static int stat_mode(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return S_ISDIR(st.st_mode) ? 2 : 1; /* 2 = каталог, 1 = файл */
+}
+/* host.fs_mode(path) -> "directory" | "file" | nil (контракт lfs.attributes(path,"mode")) */
+static int l_fs_mode(lua_State *L)
+{
+    int m = stat_mode(luaL_checkstring(L, 1));
+    if (m == 2) lua_pushstring(L, "directory");
+    else if (m == 1) lua_pushstring(L, "file");
+    else lua_pushnil(L);
+    return 1;
+}
+/* host.fs_mtime(path) -> int | nil (контракт lfs.attributes(path, "modification")) */
+static int l_fs_mtime(lua_State *L)
+{
+    struct stat st;
+    if (stat(luaL_checkstring(L, 1), &st) != 0) { lua_pushnil(L); return 1; }
+    lua_pushinteger(L, (lua_Integer)st.st_mtime);
+    return 1;
+}
+/* host.fs_size(path) -> int | nil */
+static int l_fs_size(lua_State *L)
+{
+    struct stat st;
+    if (stat(luaL_checkstring(L, 1), &st) != 0) { lua_pushnil(L); return 1; }
+    lua_pushinteger(L, (lua_Integer)st.st_size);
+    return 1;
+}
+/* host.fs_mkdir(path) — один уровень (mkdir(2)) */
+static int l_fs_mkdir(lua_State *L) { (void)L; mkdir(luaL_checkstring(L, 1), 0755); return 0; }
+/* host.fs_rmdir(path) */
+static int l_fs_rmdir(lua_State *L) { (void)L; rmdir(luaL_checkstring(L, 1)); return 0; }
+/* host.fs_remove(path) */
+static int l_fs_remove(lua_State *L) { (void)L; unlink(luaL_checkstring(L, 1)); return 0; }
+
+/* ------------------------------------------------------------------ */
+/* Lua: инициализация, загрузка app.lua, безопасный вызов             */
+/* ------------------------------------------------------------------ */
+
+/* Вызвать в Lua: app.on_event(type, par1, par2) под pcall; ошибки — в лог. */
+static void lua_event(int type, int par1, int par2)
+{
+    if (!G_L) return;
+    lua_getglobal(G_L, "app");
+    if (!lua_istable(G_L, -1)) { lua_pop(G_L, 1); return; }
+    lua_getfield(G_L, -1, "on_event");
+    if (!lua_isfunction(G_L, -1)) { lua_pop(G_L, 2); return; }
+    lua_pushinteger(G_L, type);
+    lua_pushinteger(G_L, par1);
+    lua_pushinteger(G_L, par2);
+    if (lua_pcall(G_L, 3, 0, 0) != 0) {
+        c_log("Lua error in on_event(%d,%d,%d): %s", type, par1, par2, lua_tostring(G_L, -1));
+        lua_pop(G_L, 1);
+    }
+    lua_pop(G_L, 1); /* app */
+}
+
+/* Обработчик событий inkview. par1/par2 для тапа — координаты x/y (контракт
+ * классических событий EVT_POINTERDOWN/UP из SDK; multi-touch (GetTouchInfoI)
+ * не нужен: приложение работает по одиночным тапам и клавишам). */
+static int handler(int type, int par1, int par2)
+{
+    switch (type) {
+    case EVT_INIT:
+        mkdirs(getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
+        exec_dir_of(G_exec_dir, sizeof(G_exec_dir));
+        G_L = luaL_newstate();
+        if (G_L) {
+            luaL_openlibs(G_L);
+            /* host.* биндинги */
+            {
+                static const luaL_Reg host_lib[] = {
+                    { "screen_width",  l_screen_width },
+                    { "screen_height", l_screen_height },
+                    { "clear_screen",  l_clear_screen },
+                    { "fill_area",     l_fill_area },
+                    { "invert_area",   l_invert_area },
+                    { "set_font",      l_set_font },
+                    { "font_height",   l_font_height },
+                    { "draw_text",     l_draw_text },
+                    { "text_height",   l_text_height },
+                    { "update",        l_update },
+                    { "update_done",   l_update_done },
+                    { "hourglass",     l_hourglass },
+                    { "net_connect",   l_net_connect },
+                    { "net_disconnect", l_net_disconnect },
+                    { "net_status",    l_net_status },
+                    { "sleep",         l_sleep },
+                    { "time",          l_time },
+                    { "quit",          l_quit },
+                    { "data_dir",      l_data_dir },
+                    { "exec_dir",      l_exec_dir },
+                    { "log",           l_log },
+                    { "fs_list",       l_fs_list },
+                    { "fs_mode",       l_fs_mode },
+                    { "fs_mtime",      l_fs_mtime },
+                    { "fs_size",       l_fs_size },
+                    { "fs_mkdir",      l_fs_mkdir },
+                    { "fs_rmdir",      l_fs_rmdir },
+                    { "fs_remove",     l_fs_remove },
+                    { "http_request",  l_http_request }, /* http.c */
+                    { NULL, NULL },
+                };
+                luaL_register(G_L, "host", host_lib);
+                lua_pop(G_L, 1);
+            }
+            /* package.path = <exec_dir>/lua/?.lua;<exec_dir>/?.lua;<старый> */
+            lua_getglobal(G_L, "package");
+            lua_getfield(G_L, -1, "path");
+            {
+                const char *old = lua_tostring(G_L, -1);
+                char newpath[2400];
+                snprintf(newpath, sizeof(newpath),
+                         "%s/lua/?.lua;%s/?.lua;%s", G_exec_dir, G_exec_dir, old ? old : "");
+                lua_pushstring(G_L, newpath);
+                lua_setfield(G_L, -3, "path");
+            }
+            lua_pop(G_L, 2); /* старый path-строка + package */
+            if (luaL_dostring(G_L, "require('app')") != 0) {
+                c_log("Lua bootstrap failed: %s", lua_tostring(G_L, -1));
+                lua_pop(G_L, 1);
+            }
+        }
+        break;
+    case EVT_EXIT:
+        lua_event(type, par1, par2);
+        if (G_L) { lua_close(G_L); G_L = NULL; }
+        if (G_font) { CloseFont(G_font); G_font = NULL; }
+        break;
+    case EVT_SHOW:
+    case EVT_HIDE:
+    case EVT_KEYPRESS:
+    case EVT_KEYRELEASE:
+    case EVT_POINTERDOWN:
+    case EVT_POINTERUP:
+    case EVT_NET_CONNECTED:
+    case EVT_NET_DISCONNECTED:
+        lua_event(type, par1, par2);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    InkViewMain(handler);
+    return 0;
+}

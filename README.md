@@ -1,0 +1,166 @@
+# Author.Today Sync — автономное приложение для PocketBook
+
+Автономная сборка плагина [author_today.koplugin](https://github.com/lis1991/author_today.koplugin)
+(KOReader) в виде отдельного приложения PocketBook: **нативный inkview-хост
+(C) со встроенной LuaJIT VM**, внутри — Lua-модули плагина **без изменений**.
+
+Формула: `LuaJIT VM + inkview + тот же Lua-код плагина` — то, что в прошлом
+сравнении называлось «уровень 2 (гибрид)».
+
+---
+
+## Архитектура
+
+```
+PocketBook прошивка
+└── applications/author_today_sync/
+    ├── author_today_sync        ← C-хост (inkview + LuaJIT), ~70 КБ
+    ├── ca-cert.pem              ← CA-бандл для curl (если положить)
+    └── lua/
+        ├── app.lua              ← экраны-клей (новое, ~260 строк)
+        ├── ui.lua               ← минимальный UI поверх host.* (новое)
+        ├── shim/preload.lua     ← заменяет KOReader-модули (новое)
+        │     ssl.https   → host.http_request (curl в C)
+        │     ltn12       → минимальный ltn12 (sink.table → (sink, table))
+        │     socketutil  → таймауты (уходят в curl через шим)
+        │     ffi/util    → sleep через host.sleep
+        │     luasettings → файловые настройки ("return {...}", формат KOReader)
+        │     datastorage → каталоги данных приложения
+        │     libs/libkoreader-lfs → host.fs_* (dir/attributes/mkdir/rmdir)
+        │
+        └── 8 модулей плагина — БЕЗ ИЗМЕНЕНИЙ (копии, sha256 совпадают):
+              ATUtils.lua, ATHTMLParser.lua, ATWebParse.lua, HTML2FB2Lib.lua,
+              AuthorTodayFB2.lua, AuthorTodayStorage.lua, AuthorTodayClient.lua,
+              ATImageConv.lua
+```
+
+События: `main.c` получает колбэк inkview (`EVT_INIT/SHOW/HIDE/KEYPRESS/
+POINTERDOWN/NET_CONNECTED/EXIT`) и передаёт в Lua `app.on_event(type, par1,
+par2)`. Lua рисует через биндинги `host.*` (экран/шрифты/обновление e-ink)
+и синхронизирует по сети через `host.http_request` (curl, статически).
+
+C-API inkview ограничен функциями, сверенными с официальным заголовком
+`pocketbook/SDK_6.3.0` (ветка 6.5, SDK-B288) — `InkViewMain`, `CloseApp`,
+`ScreenWidth/Height`, `ClearScreen`, `FillArea`, `InvertArea`, `OpenFont/
+CloseFont/SetFont`, `DrawTextRect`, `TextRectHeight`, `FullUpdate/
+PartialUpdate/FullUpdateHQ`, `WaitForUpdateComplete`, `ShowHourglass/
+HideHourglass`, `NetConnect/NetDisconnect/QueryNetwork` — и подмножеством,
+которое использует KOReader (`koreader-base/ffi-cdecl/inkview_decl.c`).
+Ни одного «выдуманного» вызова.
+
+`main.c` ожидает контракт `typedef int (*iv_handler)(int, int, int)` —
+как в SDK 6.x. Для multi-touch устройств новее 6.10 KOReader читает координаты
+через `GetTouchInfoI()` — v1 работает по одиночным тапам (`par1/par2` = x/y),
+расширение при необходимости делается по образцу `koreader-base/ffi/input_pocketbook.lua`.
+
+## Что проверено (без устройства и SDK)
+
+| Проверка | Результат |
+|---|---|
+| Родной тест-сьют плагина (`tests/run_tests.lua` репозитория плагина) на LuaJIT 2.1 | **401 passed, 0 failed** |
+| Модули в `lua/` байт-в-байт с плагином (sha256) | 8/8 SAME |
+| Smoke-тест проекта: шимы, контракт `ssl.https` (1, status, headers), cookies, ручные 301/302, файловые настройки, импорт cookie-jar, веб-библиотека по фикстурам, расшифровка главы == эталону, сборка FB2, запись файла, `app.lua` EVT_INIT/EVT_SHOW/тап | **27 passed, 0 failed** (`luajit tests/smoke_test.lua`) |
+| `gcc -fsyntax-only -Wall` C-хоста (стаб inkview + настоящие заголовки LuaJIT 2.1 и curl 8.14) | 0 ошибок, 0 предупреждений |
+
+Не проверено на этой стадии (по-честному): кросс-компиляция и запуск на
+устройстве — это следующий этап (см. «Сборка»).
+
+## Сборка
+
+SDK на компьютере можно не держать — так же, как в форке
+pocketbook-coolreader: docker-образ с SDK берётся из его
+`tools/docker/inputs.json` / `tools/docker-build-pocketbook.sh`.
+
+Локально (если SDK есть):
+
+```sh
+# 1. проверка синтаксиса на ПК (SDK не нужен)
+make desktop-check LUAJIT_INC=/путь/к/luajit-2.1/src CURL_INC=/путь/к/curl/include
+
+# 2. LuaJIT 2.1 для ARM (мягкий флоат ABI прошивки PocketBook)
+make luajit PBSDK=/путь/к/SDK-B288
+
+# 3. хост
+PBSDK=/путь/к/SDK-B288 make pb CURL_DIR=/путь/к/pocketbook-curl
+
+# 4. пакет author_today_sync.zip
+make package PBSDK=/путь/к/SDK-B288 CURL_DIR=/путь/к/pocketbook-curl
+```
+
+- **curl** линкуется статически. Собранный под PocketBook curl 8.23.0 уже
+  вендорится форком pocketbook-coolreader (`tools/docker/inputs.json`) —
+  возьмите оттуда include/ + lib/libcurl.a в `CURL_DIR`.
+- **LuaJIT**: рабочая конфигурация кросс-сборки под PocketBook — в
+  `koreader-base` (LuaJIT job таргета pocketbook); сверьте флаги ABI
+  (softfp) там.
+- **CA-бандл**: положите `ca-cert.pem` (например, с curl.se/ca/cacert.pem)
+  рядом с бинарем — curl начнёт проверять цепочку TLS. Без бандла
+  `http.c` работает в MVP-режиме (VERIFYPEER=0) — помечено в коде как
+  «заменить на бандл».
+
+## Установка и данные
+
+`author_today_sync.zip` распаковать в корень `/mnt/ext1`:
+
+```
+/mnt/ext1/applications/author_today_sync/   бинарь + lua/ + ca-cert.pem
+/mnt/ext1/system/bin/author_today_sync.app  ярлык для книжной полки
+```
+
+Формат пакета тот же, что у KOReader и форка кулредера.
+
+Данные приложения:
+
+| Путь | Что там |
+|---|---|
+| `/mnt/ext1/author_today_sync/settings/author_today.lua` | настройки (формат совместим с KOReader `LuaSettings`) |
+| `/mnt/ext1/author_today_sync/cookies.txt` | выгрузка кук из браузера — импортируется при старте, файл переименовывается в `cookies.imported` |
+| `/mnt/ext1/author_today_sync/at_sync.log` | журнал (host.log + ошибки Lua) |
+| `/mnt/ext1/author_today_sync/author.today/` | скачанные FB2 (меняется ключом `download_folder`) |
+
+Вход: файл кук (`LoginCookie` — выгрузка «Get cookies.txt»/«EditThisCookie»
+после входа на author.today) **или** `login`/`password` в настройках. Все
+режимы входа реализованы в самом плагине (password/токен/2FA/cookie) и
+работают через `AuthorTodayClient` без изменений.
+
+Ключи настроек: `download_folder`, `font_name` (по умолчанию `Liberation`),
+`font_size` (26), остальные — внутренние плагина (`web_mode`, `api_token`,
+`cookies`, `works`, `request_delay` и т.д.).
+
+## Ограничения v1 (честно)
+
+1. **Скачивание — только готовая FB2 с сервера** (`/v1/work/{id}/download`,
+   без картинок). Если сервер не отдал файл (платная/защищённая книга),
+   приложение покажет ошибку плагина. Сборка FB2 из расшифрованных глав
+   (fallback из `main.lua` плагина) — этап 2: все детали уже в `lua/`
+   (ATWebParse + ATUtils.decryptChapterText + AuthorTodayFB2:build), нужно
+   перенести цикл из main.lua в app.lua.
+2. UI минимальный: списки + тапы + клавиша Back. Нет текстового ввода на
+   устройстве (пароль только через settings-файл/файл кук с ПК).
+3. HTTP синхронный (курсор-песочные часы на время запроса). Асинхронность
+   (`EVT_ASYNC_TASK_FINISHED`) — этап 3.
+4. Картинки в главах не конвертируются: `ATImageConv.convertToPng` требует
+   KOReader BlitBuffer и в автономной сборке деградирует (pcall-защита в
+   самом плагине; URL-трюк `format=jpeg` против webp работает и так).
+5. Нет OTA — обновление перепаковкой zip (по образцу staging/rollback
+   форка можно добавить позже).
+
+## Тесты
+
+```sh
+# дымовой тест проекта (мок C-хоста, фикстуры плагина)
+luajit tests/smoke_test.lua
+
+# полный сьют логики плагина — в репозитории плагина
+git clone https://github.com/lis1991/author_today.koplugin && cd author_today.koplugin
+luajit tests/run_tests.lua
+```
+
+## Версионные оговорки
+
+- inkview-контракт сверён с SDK-B288 ветки 6.5 (`inkview.h`); для старых
+  прошивок (< 6.x) могут отличаться `NetConnect*`/события — проверяйте по
+  своему SDK. Уточните модель и версию прошивки (`U632.6.11.2001` → PB632,
+  Touch HD 3) — от этого зависит таргет сборки.
+- LuaJIT v2.1 (roll), 5.1 API: `luaL_register`, без `luaL_tolstring` (5.3+).
+- curl: любой 8.x; контракт повторяет LuaSec-склейку заголовков через `", "`.

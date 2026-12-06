@@ -1,0 +1,259 @@
+/*
+ * http.c — host.http_request() для хоста Author.Today Sync.
+ *
+ * Контракт повторяет то, что AuthorTodayClient.lua ждёт от ssl.https
+ * (LuaSec), а Lua-шим ssl.https (lua/shim/preload.lua) передаёт дальше:
+ *
+ *   status, headers, body = host.http_request(url, method, headers, body, timeout)
+ *     url     : строка
+ *     method  : "GET"/"POST"/...
+ *     headers : { "Name: value", ... } — массив готовых строк заголовков
+ *     body    : строка или nil
+ *     timeout : суммарный таймаут, сек (nil -> 120)
+ *   Возвращает: status (число), headers (таблица, ключи в нижнем регистре,
+ *   повторы склеены ", " — так же, как LuaSec), body (строка, сырые байты).
+ *   При транспортной ошибке: nil, сообщение об ошибке.
+ *
+ * Редиректы НЕ идут автоматически: AuthorTodayClient сам обрабатывает
+ * 301/302 (ему нужен заголовок location и его cookie-логика).
+ *
+ * TLS: на устройстве CA-бандл кладётся рядом с приложением
+ * (applications/author_today_sync/ca-cert.pem). Если файл есть —
+ * CURLOPT_CAINFO на него; если нет — VERIFYPEER/VERIFYHOST отключаются
+ * (MVP-режим, в README помечено как «заменить на бандл»).
+ *
+ * curl линкуется статически; собранный под PocketBook curl берётся из
+ * вендоринга форка pocketbook-coolreader (curl 8.23.0,
+ * tools/docker/inputs.json в репозитории форка).
+ */
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <curl/curl.h>
+#include <lua.h>
+#include <lauxlib.h>
+
+#ifndef AT_APP_DIR
+#define AT_APP_DIR "/mnt/ext1/applications/author_today_sync"
+#endif
+#define AT_CAINFO AT_APP_DIR "/ca-cert.pem"
+#define DEFAULT_TIMEOUT 120
+
+typedef struct {
+    char *data;
+    size_t size;
+} membuf_t;
+
+typedef struct {
+    lua_State *L;
+    int hdr_idx; /* стековый индекс таблицы заголовков */
+    int status_seen;
+} hdr_ctx_t;
+
+static void *membuf_append(membuf_t *b, const void *src, size_t n)
+{
+    char *p = (char *)realloc(b->data, b->size + n + 1);
+    if (!p) return NULL;
+    b->data = p;
+    memcpy(b->data + b->size, src, n);
+    b->size += n;
+    b->data[b->size] = 0;
+    return b->data;
+}
+
+static size_t write_body_cb(void *src, size_t sz, size_t nm, void *ud)
+{
+    membuf_t *b = (membuf_t *)ud;
+    size_t n = sz * nm;
+    if (!membuf_append(b, src, n)) return 0; /* 0 = сигнал curl об ошибке памяти */
+    return n;
+}
+
+static void rstrip(char *s)
+{
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' ||
+                       s[len - 1] == ' '  || s[len - 1] == '\t')) {
+        s[--len] = 0;
+    }
+}
+
+/* Заголовки ответа: имя -> значение (нижний регистр), повторы через ", "
+ * — именно так их склеивает LuaSec (см. комментарий к parseSetCookie в
+ * AuthorTodayClient.lua: «LuaSec склеивает несколько заголовков через ", "»). */
+static size_t header_cb(void *src, size_t sz, size_t nm, void *ud)
+{
+    hdr_ctx_t *ctx = (hdr_ctx_t *)ud;
+    size_t n = sz * nm;
+    const char *line = (const char *)src;
+    const char *colon;
+    char name[128];
+    char value[16384];
+    size_t name_len, i, cp;
+
+    /* конец секции заголовков / пустая строка */
+    if (n < 2 || (line[0] == '\r' && line[1] == '\n') || line[0] == '\n') return n;
+    if (!ctx->status_seen && strncmp(line, "HTTP/", 5) == 0) {
+        ctx->status_seen = 1;
+        return n;
+    }
+    colon = (const char *)memchr(line, ':', n);
+    if (!colon || colon == line) return n;
+
+    name_len = (size_t)(colon - line);
+    if (name_len >= sizeof(name)) return n; /* слишком длинное имя — пропускаем */
+    for (i = 0; i < name_len; i++) name[i] = (char)tolower((unsigned char)line[i]);
+    name[name_len] = 0;
+
+    cp = n - name_len - 1;
+    if (cp >= sizeof(value)) cp = sizeof(value) - 1;
+    memcpy(value, colon + 1, cp);
+    value[cp] = 0;
+    rstrip(value);
+
+    lua_getfield(ctx->L, ctx->hdr_idx, name);
+    if (lua_isnil(ctx->L, -1)) {
+        lua_pop(ctx->L, 1);
+        lua_pushstring(ctx->L, value);
+    } else {
+        const char *prev = lua_tostring(ctx->L, -1);
+        size_t prev_len = prev ? strlen(prev) : 0;
+        char *joined = (char *)malloc(prev_len + strlen(value) + 3);
+        if (joined) {
+            memcpy(joined, prev, prev_len);
+            joined[prev_len] = 0;
+            strcat(joined, ", ");
+            strcat(joined, value);
+            lua_pop(ctx->L, 1);
+            lua_pushstring(ctx->L, joined);
+            free(joined);
+        } else {
+            lua_pop(ctx->L, 1);
+            lua_pushstring(ctx->L, value);
+        }
+    }
+    lua_setfield(ctx->L, ctx->hdr_idx, name);
+    return n;
+}
+
+/* Отдаёт Lua таблицу заголовков и тело, чистит ресурсы. */
+static int finish_ok(lua_State *L, CURL *curl, struct curl_slist *req_hdrs,
+                     membuf_t *body, hdr_ctx_t *hctx, long status)
+{
+    lua_pushinteger(L, (lua_Integer)status);
+    lua_pushvalue(L, hctx->hdr_idx);
+    lua_remove(L, hctx->hdr_idx);
+    lua_pushlstring(L, body->data ? body->data : "", body->size);
+
+    curl_easy_cleanup(curl);
+    if (req_hdrs) curl_slist_free_all(req_hdrs);
+    free(body->data);
+    return 3;
+}
+
+static int finish_err(lua_State *L, CURL *curl, struct curl_slist *req_hdrs,
+                      membuf_t *body, const char *msg)
+{
+    if (curl) curl_easy_cleanup(curl);
+    if (req_hdrs) curl_slist_free_all(req_hdrs);
+    free(body->data);
+    lua_pushnil(L);
+    lua_pushstring(L, msg ? msg : "curl error");
+    return 2;
+}
+
+static int curl_global_ready = 0;
+static void ensure_curl_global(void)
+{
+    if (!curl_global_ready) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        curl_global_ready = 1;
+    }
+}
+
+int l_http_request(lua_State *L)
+{
+    const char *url = luaL_checkstring(L, 1);
+    const char *method = luaL_optstring(L, 2, "GET");
+    size_t body_len = 0;
+    const char *body = lua_isnoneornil(L, 4) ? NULL : luaL_checklstring(L, 4, &body_len);
+    long timeout = (long)luaL_optnumber(L, 5, DEFAULT_TIMEOUT);
+
+    CURL *curl = NULL;
+    struct curl_slist *req_hdrs = NULL;
+    membuf_t body_buf = { NULL, 0 };
+    hdr_ctx_t hctx;
+    char errbuf[CURL_ERROR_SIZE] = {0};
+    long status = 0;
+    struct stat ca_st;
+    CURLcode rc;
+    int i, n_hdrs;
+
+    luaL_checktype(L, 3, LUA_TTABLE);
+
+    ensure_curl_global();
+
+    curl = curl_easy_init();
+    if (!curl) return finish_err(L, NULL, NULL, &body_buf, "curl_easy_init failed");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L); /* редиректы руками в Lua */
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout > 0 ? timeout : DEFAULT_TIMEOUT);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    /* gzip/deflate: curl сам распакует, Lua видит уже распакованное тело */
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+
+    /* TLS: CA-бандл рядом с приложением, если он есть */
+    if (stat(AT_CAINFO, &ca_st) == 0 && S_ISREG(ca_st.st_mode)) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, AT_CAINFO);
+    } else {
+        /* MVP: без бандла проверка цепочки отключена; см. README */
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
+
+    /* Заголовки запроса: массив строк "Name: value" */
+    /* curl сам ставит Content-Length по POSTFIELDS — дубликат из Lua
+     * (его ставит AuthorTodayClient) отфильтровываем */
+    n_hdrs = (int)lua_objlen(L, 3);
+    for (i = 1; i <= n_hdrs; i++) {
+        const char *h;
+        lua_rawgeti(L, 3, i);
+        h = lua_tostring(L, -1);
+        if (h && h[0] && strncasecmp(h, "Content-Length:", 15) != 0)
+            req_hdrs = curl_slist_append(req_hdrs, h);
+        lua_pop(L, 1);
+    }
+    if (req_hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_hdrs);
+
+    if (body && body_len > 0) {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_len);
+    }
+
+    /* сбор ответа */
+    lua_newtable(L);
+    hctx.L = L;
+    hctx.hdr_idx = lua_gettop(L);
+    hctx.status_seen = 0;
+
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_body_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body_buf);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
+
+    rc = curl_easy_perform(curl);
+    if (rc != CURLE_OK) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "curl: %s%s", errbuf[0] ? errbuf : curl_easy_strerror(rc),
+                 rc == CURLE_OPERATION_TIMEDOUT ? " (timeout)" : "");
+        return finish_err(L, curl, req_hdrs, &body_buf, msg);
+    }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+    return finish_ok(L, curl, req_hdrs, &body_buf, &hctx, status);
+}

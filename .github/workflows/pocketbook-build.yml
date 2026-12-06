@@ -1,0 +1,224 @@
+# =============================================================================
+# Ручная сборка standalone-приложения для PocketBook (C-хост inkview +
+# встроенная LuaJIT VM + Lua-код плагина) — по образцу CI KOReader.
+#
+# Куда положить:  .github/workflows/pocketbook-build.yml
+# Как запустить:  вкладка Actions -> "PocketBook build (manual)" -> Run workflow
+# Результат:      артефакт ZIP. Распаковать в КОРЕНЬ накопителя читалки:
+#                 появится applications/<APP>.app и applications/<APP>/ (Lua-код).
+#
+# Ожидаемая структура репозитория (менять под себя):
+#   host/*.c, host/*.h  — C-хост: InkViewMain(handler) + встроенная LuaJIT VM
+#                         (биндинги inkview/curl через FFI или lua_pushcfunction)
+#   lua/                — Lua-код приложения: ваша копия кода плагина
+#                         author_today.koplugin с шимами (AuthorTodayClient.lua
+#                         -> HTTP-биндинг, main.lua -> inkview-UI, без
+#                         зависимостей от KOReader). Workflow НЕ тянет плагин
+#                         с GitHub — вы вендорите его в lua/.
+#
+# Каждое значение ниже взято из работающих конфигов KOReader (не выдумано):
+#   - docker-образ:  koreader/.ci/build_jobs.yml, job "pocketbook"
+#                    -> image: koreader/kopb:6.0.0-22.04
+#   - тулчейны:      koreader/virdevenv, docker/ubuntu/kopb/Dockerfile
+#                    -> koxtoolchain "pocketbook" + "pocketbookhf",
+#                       распакованы в /opt/x-tools/<CHOST>/bin
+#   - CHOST/CFLAGS:  koreader-base/Makefile.defs, блоки TARGET=pocketbook и
+#                    TARGET=pocketbookhf (см. шаг "Resolve toolchain")
+#   - LuaJIT:        koreader-base/thirdparty/luajit/CMakeLists.txt
+#                    -> upstream LuaJIT/LuaJIT @ b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+#   - inkview:       koreader/pocketbook-inkview, каталог "612" (SDK 6.12):
+#                    inkview.h + ЛИНКУЕМЫЙ стаб libinkview.so. Реальная
+#                    libinkview.so подставляется прошивкой при запуске (DT_NEEDED).
+#   - структура ZIP: koreader/make/pocketbook.mk (applications/ в корне)
+#   - проверка ARM:  koreader/make/pocketbook.mk (file ... | grep ARM)
+#
+# Осознанные отличия от KOReader:
+#   - LuaJIT собирается ванильный, без патчей KOReader (makefile-tweaks,
+#     table.pack, ffi.libc): Lua-код плагина совместим с LuaJIT 5.1 как есть.
+#     Патчи при необходимости: koreader-base/thirdparty/luajit/*.patch
+#   - хедер SDK 6.12 обратная совместимость: используйте только функции,
+#     доступные в целевой прошивке; при проблемах на старых устройствах
+#     поменяйте INKVIEW_VER на 610/611 (каталоги есть в pocketbook-inkview).
+# =============================================================================
+
+name: PocketBook build (manual)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Целевая прошивка PocketBook'
+        type: choice
+        required: true
+        default: softfp
+        options:
+          - softfp      # arm-pocketbook-linux-gnueabi, glibc <= 2.5 — большинство устройств
+          - hardfloat   # arm-pocketbookhf-linux-gnueabihf, glibc <= 2.41 — новые прошивки
+      strip:
+        description: 'Стрипать бинарь после линковки'
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build:
+    name: atsync (${{ inputs.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: koreader/kopb:6.0.0-22.04
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Имя приложения (файл applications/<APP>.app и каталог Lua-кода).
+      APP: atsync
+      # LuaJIT — тот же коммит, что пиннит koreader-base/thirdparty/luajit.
+      LUAJIT_REF: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+      # koreader/pocketbook-inkview: хедер + стаб libinkview.so (SDK 6.12).
+      INKVIEW_REF: 573e64298c47b1f8e444640d89e80df4b8e2808f
+      INKVIEW_VER: '612'
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Precheck repo layout
+        run: |
+          set -e
+          ls host/*.c >/dev/null 2>&1 \
+            || { echo "::error::Нет host/*.c — положите C-хост (inkview + LuaJIT) в каталог host/"; exit 1; }
+          test -d lua \
+            || { echo "::error::Нет каталога lua/ — положите туда Lua-код приложения и плагина"; exit 1; }
+
+      - name: Install zip if missing
+        run: |
+          command -v zip >/dev/null 2>&1 \
+            || { apt-get update -qq && apt-get install -y -qq zip; }
+
+      - name: Resolve toolchain (softfp / hardfloat)
+        id: tc
+        run: |
+          set -e
+          case "${{ inputs.target }}" in
+            softfp)
+              # koreader-base/Makefile.defs: TARGET=pocketbook
+              chost=arm-pocketbook-linux-gnueabi
+              # ARMV7_A8_ARCH + -mfloat-abi=softfp
+              cflags="-march=armv7-a -mtune=cortex-a8 -mfpu=neon -mthumb -mfloat-abi=softfp"
+              ;;
+            hardfloat)
+              # koreader-base/Makefile.defs: TARGET=pocketbookhf
+              chost=arm-pocketbookhf-linux-gnueabihf
+              cflags="-march=armv8.2-a -mfloat-abi=hard -mthumb -mcpu=cortex-a55"
+              ;;
+            *) echo "::error::Неизвестный target: ${{ inputs.target }}"; exit 1 ;;
+          esac
+          TC_BIN="/opt/x-tools/${chost}/bin"
+          test -x "${TC_BIN}/${chost}-gcc" \
+            || { echo "::error::Тулчейн ${chost} не найден в образе koreader/kopb"; exit 1; }
+          echo "chost=${chost}"  >> "$GITHUB_OUTPUT"
+          echo "cflags=${cflags}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch pinned LuaJIT
+        run: |
+          set -e
+          mkdir luajit && cd luajit
+          git init -q
+          git remote add origin https://github.com/LuaJIT/LuaJIT.git
+          git fetch -q --depth 1 origin "$LUAJIT_REF"
+          git checkout -q FETCH_HEAD
+
+      - name: Build LuaJIT (cross)
+        env:
+          CHOST: ${{ steps.tc.outputs.chost }}
+          TCFLAGS: ${{ steps.tc.outputs.cflags }}
+        run: |
+          set -e
+          TC_BIN="/opt/x-tools/${CHOST}/bin"
+          # Кросс-сборка по документированной схеме LuaJIT: хост-инструменты
+          # собираются 32-битными (gcc -m32), цель — ARM через CROSS+TARGET_FLAGS.
+          # -mfloat-abi в TARGET_FLAGS заодно включает LJ_ABI_SOFTFP внутри LuaJIT.
+          make -C luajit -j"$(nproc)" amalg \
+            HOST_CC="gcc -m32" \
+            CROSS="${TC_BIN}/${CHOST}-" \
+            TARGET_FLAGS="$TCFLAGS" \
+            TARGET_SYS=Linux \
+            TARGET_AR="${TC_BIN}/${CHOST}-ar rcus" \
+            TARGET_RANLIB="${TC_BIN}/${CHOST}-ranlib" \
+            TARGET_STRIP="${TC_BIN}/${CHOST}-strip"
+          # Проверка "собралось под ARM" — как в koreader/make/pocketbook.mk.
+          file luajit/src/luajit | grep -q ARM
+          test -f luajit/src/libluajit.a
+
+      - name: Fetch inkview header + link stub
+        run: |
+          set -e
+          mkdir inkview && cd inkview
+          git init -q
+          git remote add origin https://github.com/koreader/pocketbook-inkview.git
+          git fetch -q --depth 1 origin "$INKVIEW_REF"
+          git checkout -q FETCH_HEAD
+          ls "${INKVIEW_VER}/inkview.h" "${INKVIEW_VER}/libinkview.so"
+
+      - name: Build C host
+        env:
+          CHOST: ${{ steps.tc.outputs.chost }}
+          TCFLAGS: ${{ steps.tc.outputs.cflags }}
+        run: |
+          set -e
+          TC_BIN="/opt/x-tools/${CHOST}/bin"
+          CC="${TC_BIN}/${CHOST}-gcc"
+          CFLAGS_ALL="-O2 $TCFLAGS -I luajit/src -I inkview/${INKVIEW_VER}"
+          mkdir -p build
+          for f in host/*.c; do
+            "$CC" $CFLAGS_ALL -c "$f" -o "build/$(basename "${f%.c}").o"
+          done
+          # Линкуемся со статической LuaJIT и стабом libinkview.so:
+          # в бинаре останется DT_NEEDED libinkview.so — его даст прошивка.
+          # -Wl,-z,noexecstack — требование прошивок 6.11.1480+ (см. platform/
+          # pocketbook/koreader.app в KOReader).
+          "$CC" $TCFLAGS -o "build/${APP}.app" build/*.o \
+            luajit/src/libluajit.a \
+            -L "inkview/${INKVIEW_VER}" -linkview \
+            -ldl -lm \
+            -Wl,-z,noexecstack
+          if [ "${{ inputs.strip }}" = "true" ]; then
+            "${TC_BIN}/${CHOST}-strip" --strip-unneeded "build/${APP}.app"
+          fi
+
+      - name: Verify binaries (ARM + DT_NEEDED)
+        env:
+          CHOST: ${{ steps.tc.outputs.chost }}
+        run: |
+          set -e
+          RE="/opt/x-tools/${CHOST}/bin/${CHOST}-readelf"
+          file "build/${APP}.app" | grep -q ARM
+          echo "--- DT_NEEDED:"
+          "$RE" -d "build/${APP}.app" | grep NEEDED
+          "$RE" -d "build/${APP}.app" | grep -q libinkview \
+            || { echo "::error::Нет зависимости libinkview.so"; exit 1; }
+
+      - name: Package ZIP (applications/ в корне, как в KOReader)
+        run: |
+          set -e
+          mkdir -p "stage/applications/${APP}"
+          cp "build/${APP}.app" stage/applications/
+          # Lua-код рядом с бинарем; C-хост должен находить его через
+          # /proc/self/exe (каталог applications/<APP>/ рядом с .app).
+          cp -a lua/. "stage/applications/${APP}/"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          mkdir -p dist
+          ( cd stage && zip -qr "../dist/${APP}-pb-${SHORT_SHA}-${{ inputs.target }}.zip" applications )
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP }}-pocketbook-${{ inputs.target }}
+          path: dist/*
+          if-no-files-found: error
