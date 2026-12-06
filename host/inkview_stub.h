@@ -41,6 +41,28 @@ typedef struct ifont_s {
 
 typedef int (*iv_handler)(int type, int par1, int par2);
 
+/* Минимальный taskinfo (в реальном SDK полей больше — см. inkview.h) */
+typedef struct subtaskinfo_s {
+    int id;
+    char *name;
+    char *book;
+    int fgindex;
+    int order;
+    int rsv_1s;
+} subtaskinfo;
+
+typedef struct taskinfo_s {
+    int task;
+    int nsubtasks;
+    unsigned int flags;
+    int fbshmkey;
+    int fbshmsize;
+    int mainpid;
+    char *appname;
+    void *icon;
+    subtaskinfo *subtasks;
+} taskinfo;
+
 #define EVT_INIT 21
 #define EVT_EXIT 22
 #define EVT_SHOW 23
@@ -53,6 +75,8 @@ typedef int (*iv_handler)(int type, int par1, int par2);
 #define EVT_POINTERMOVE 31
 #define EVT_NET_CONNECTED 256
 #define EVT_NET_DISCONNECTED 257
+#define EVT_FOREGROUND 151
+#define EVT_BACKGROUND 152
 
 #define BLACK 0x000000
 #define WHITE 0xffffff
@@ -89,6 +113,31 @@ void HideHourglass();
 int NetConnect(const char *name);
 int NetDisconnect();
 int QueryNetwork();
+
+/* Панель/полноэкранный режим (inkview.h 612) */
+typedef enum {
+    PANEL_DISABLED = 0,
+    PANEL_ENABLED = (1 << 1),
+    PANEL_EVENT_NO_HANDLING = (1 << 2),
+    PANEL_NO_FB_OFFSET = (1 << 3),
+    PANEL_NO_SELF_UPDATE = (1 << 4)
+} PANEL_FLAGS;
+void SetPanelType(int type);
+int GetPanelType();
+void iv_fullscreen();
+void iv_nofullscreen();
+
+/* Диагностика задачи и ввода (inkview.h 612) */
+char *iv_evttype(int type);
+int GetCurrentTask();
+void GetActiveTask(int *task, int *subtask);
+int IsTaskActive();
+int MultitaskingSupported();
+int IsTouchScreenEnabled(void);
+int get_keylock();
+char *GetDeviceModel();
+char *GetSoftwareVersion();
+taskinfo *GetTaskInfo(int task);
 
 #ifdef __cplusplus
 }

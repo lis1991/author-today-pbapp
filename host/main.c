@@ -361,6 +361,28 @@ static void lua_event(int type, int par1, int par2)
     lua_pop(G_L, 1); /* app */
 }
 
+/* Диагностика "тапы не доходят": состояние задачи и ввода. Все функции —
+ * из libinkview (объявлены в inkview.h 612, стабильно есть и в новых
+ * прошивках). Строки попадают в atsync-crash.log. */
+static void log_task_state(const char *when)
+{
+    int cur = GetCurrentTask();
+    int atask = -1, asub = -1;
+    taskinfo *ti = GetTaskInfo(cur);
+
+    GetActiveTask(&atask, &asub);
+    logmarkf("TASK [%s] cur=%d active=%d/%d isActive=%d multitask=%d touch=%d keylock=%d",
+             when, cur, atask, asub, IsTaskActive(), MultitaskingSupported(),
+             IsTouchScreenEnabled() ? 1 : 0, get_keylock());
+    logmarkf("TASK [%s] model=%s fw=%s appname=%s flags=0x%08x nsubtasks=%d",
+             when,
+             GetDeviceModel() ? GetDeviceModel() : "?",
+             GetSoftwareVersion() ? GetSoftwareVersion() : "?",
+             (ti && ti->appname) ? ti->appname : "?",
+             ti ? ti->flags : 0,
+             ti ? ti->nsubtasks : -1);
+}
+
 /* Экран ошибки загрузки Lua средствами чистого inkview: приложение в этом
  * состоянии всё равно не работает — покажем текст ошибки вместо пустого
  * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
@@ -387,13 +409,21 @@ static void draw_bootstrap_error(const char *err)
 static int handler(int type, int par1, int par2)
 {
     /* ОТЛАДКА (убрать после диагностики): каждое событие — строка в
-     * atsync-crash.log, чтобы видеть, что реально шлёт прошивка
-     * при тапах и нажатиях клавиш (нумерация pointer-событий
-     * различается между старыми и новыми прошивками). */
-    logmarkf("EVT type=%d par1=%d par2=%d", type, par1, par2);
+     * atsync-crash.log; iv_evttype() из libinkview даёт имя события. */
+    {
+        char *evname = iv_evttype(type);
+        logmarkf("EVT type=%d (%s) par1=%d par2=%d", type, evname ? evname : "?", par1, par2);
+    }
     switch (type) {
     case EVT_INIT:
         logmark("EVT_INIT: enter");
+        /* Полноэкранный режим без системной панели: иначе inkview оставляет
+         * себе служебные зоны (панель, углы экрана) и может перехватывать
+         * тапы, не доставляя их приложению (симптом: EVT_POINTERDOWN/UP
+         * вообще не приходят). */
+        iv_fullscreen();
+        SetPanelType(PANEL_DISABLED);
+        log_task_state("init");
         mkdirs(getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR);
         exec_dir_of(G_exec_dir, sizeof(G_exec_dir));
         G_L = luaL_newstate();
@@ -483,6 +513,14 @@ static int handler(int type, int par1, int par2)
             break;
         }
         logmark("EVT_SHOW: -> app.on_event");
+        lua_event(type, par1, par2);
+        break;
+    case EVT_FOREGROUND:
+        log_task_state("foreground");
+        lua_event(type, par1, par2);
+        break;
+    case EVT_BACKGROUND:
+        log_task_state("background");
         lua_event(type, par1, par2);
         break;
     case EVT_HIDE:
