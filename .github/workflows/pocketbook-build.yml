@@ -77,6 +77,19 @@
 #   строку линковки добавлен -lrt. Для hardfloat-тулчейна с современным
 #   glibc это безвредный пустой стаб, один линк на обе цели.
 #
+# v6 — публикация в Releases + диагностика краша на устройстве:
+#   1. permissions: contents: write и шаг "Publish to Releases": ZIP каждой
+#      успешной сборки публикуется на rolling-тег "continuous" (одна и та же
+#      страница релиза, ассеты перезаписываются; сборки softfp и hardfloat
+#      живут рядом — суффикс цели в имени файла). Артефакт на странице
+#      прогона тоже остаётся.
+#   2. В host/ добавлен crashlog.c (файлы хоста в репо): вехи старта в
+#      /mnt/ext1/atsync-crash.log + обработчики SIGSEGV/SIGBUS/SIGILL/
+#      SIGFPE/SIGABRT с адресом. Трактовка: файла нет вовсе — бинарь не дошёл
+#      до main() (ошибка загрузки: библиотека/символ/ABI); есть вехи до N и
+#      нет N+1 — падение между ними; строка "CRASH: signal ..." — segfault в
+#      нашем коде, последняя веха показывает место.
+#
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
 #     совместим с LuaJIT 5.1 как есть.
@@ -88,7 +101,7 @@
 name: PocketBook build (manual)
 
 permissions:
-  contents: read
+  contents: write   # публикация ZIP в Releases (rolling-тег continuous)
 
 on:
   workflow_dispatch:
@@ -388,3 +401,22 @@ jobs:
           name: ${{ env.APP }}-pocketbook-${{ steps.inp.outputs.target }}
           path: dist/*
           if-no-files-found: error
+
+      - name: Publish to Releases (rolling tag "continuous")
+        # ZIP появляется и в Releases (вкладка репо, постоянный адрес),
+        # и на странице прогона (артефакт). Ассеты с тем же именем
+        # перезаписываются; сборки softfp/hardfloat различаются суффиксом.
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: continuous
+          name: 'atsync — continuous build'
+          body: |
+            Автосборка №${{ github.run_number }}, commit ${{ github.sha }}.
+            Цель: ${{ steps.inp.outputs.target }}.
+            ZIP распаковать в КОРЕНЬ накопителя читалки (появится applications/atsync.app и applications/atsync/).
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: 'true'
