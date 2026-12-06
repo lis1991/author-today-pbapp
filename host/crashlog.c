@@ -13,6 +13,8 @@
  *   - есть вехи до N, нет N+1  -> падение между ними;
  *   - строка "CRASH: signal…"  -> segfault/abort в нашем коде: последняя
  *                                 веха покажет место.
+ *   - "require('app') FAILED: <текст>" — ошибка Lua-инициализации; тот же
+ *                                 текст выводится и на экран устройства.
  *
  * Путь выбран /mnt/ext1 — он виден по USB как корень накопителя. Пишем
  * append-ом через open/write/close (без stdio-буферов), чтобы журнал
@@ -20,6 +22,7 @@
  */
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -70,4 +73,16 @@ void logmark(const char *msg)
     wl(fd, msg);
     wl(fd, "\n");
     close(fd);
+}
+
+/* То же, но с форматированием: logmarkf("require failed: %s", err) */
+void logmarkf(const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    logmark(buf);
 }

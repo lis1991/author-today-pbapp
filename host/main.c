@@ -53,6 +53,7 @@ int l_http_request(lua_State *L);
 /* Аварийный журнал запуска (crashlog.c): /mnt/ext1/atsync-crash.log */
 void crashlog_install(void);
 void logmark(const char *msg);
+void logmarkf(const char *fmt, ...);
 
 /* Каталог данных по умолчанию (первый ext-раздел у PocketBook).
  * Можно переопределить env-переменной AT_DATA_DIR или -DAT_DEFAULT_DATA_DIR=... */
@@ -64,6 +65,10 @@ void logmark(const char *msg);
 static lua_State *G_L = NULL;
 static ifont *G_font = NULL;
 static char G_exec_dir[1024] = {0};
+/* Текст ошибки загрузки Lua (если require('app') упал) — показываем на
+ * экране при EVT_SHOW, чтобы «Crash» не был единственной информацией. */
+static char G_bootstrap_errbuf[512] = {0};
+static const char *G_bootstrap_error = NULL;
 
 /* ------------------------------------------------------------------ */
 /* Утилиты                                                            */
@@ -104,12 +109,34 @@ static void mkdirs(const char *path)
     mkdir(buf, 0755);
 }
 
+/* Каталог приложения: dirname(/proc/self/exe) + имя бинаря без ".app".
+ * Раскладка PocketBook/KOReader: applications/atsync.app (бинарь) и
+ * applications/atsync/ (рядом каталог с Lua-кодом). Раньше брали только
+ * dirname (/mnt/ext1/applications) — package.path смотрел на уровень ВЫШЕ
+ * каталога с Lua, и require('app') на устройстве не находил модули
+ * ("Crash" при запуске, см. atsync-crash.log). */
 static void exec_dir_of(char *out, size_t n)
 {
-    ssize_t len = readlink("/proc/self/exe", out, n - 1);
-    if (len <= 0) { out[0] = '.'; out[1] = 0; return; }
-    out[len] = 0;
-    dirname(out); /* dirname() мутирует буфер на месте */
+    char exe[1024];
+    char dir[1024];
+    char name[512];
+    char *base, *slash;
+    size_t bl;
+    ssize_t len;
+
+    len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0) { snprintf(out, n, "."); return; }
+    exe[len] = 0;
+
+    /* имя бинаря без суффикса ".app": atsync.app -> atsync */
+    snprintf(name, sizeof(name), "%s", exe);
+    slash = strrchr(name, '/');
+    base = slash ? slash + 1 : name;
+    bl = strlen(base);
+    if (bl > 4 && strcmp(base + bl - 4, ".app") == 0) base[bl - 4] = 0;
+
+    snprintf(dir, sizeof(dir), "%s", exe);
+    snprintf(out, n, "%s/%s", dirname(dir), base);
 }
 
 /* ------------------------------------------------------------------ */
@@ -334,6 +361,26 @@ static void lua_event(int type, int par1, int par2)
     lua_pop(G_L, 1); /* app */
 }
 
+/* Экран ошибки загрузки Lua средствами чистого inkview: приложение в этом
+ * состоянии всё равно не работает — покажем текст ошибки вместо пустого
+ * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
+static void draw_bootstrap_error(const char *err)
+{
+    ifont *f = OpenFont((char *)"Liberation", 24, 1);
+
+    ClearScreen();
+    if (f) {
+        SetFont(f, 0x000000);
+        DrawTextRect(10, 10, ScreenWidth() - 20, ScreenHeight() / 3,
+                     (char *)"Ошибка загрузки Lua (лог: at_sync.log):", ALIGN_LEFT);
+        DrawTextRect(10, ScreenHeight() / 3, ScreenWidth() - 20,
+                     ScreenHeight() - ScreenHeight() / 3 - 20,
+                     (char *)err, ALIGN_LEFT);
+        CloseFont(f);
+    }
+    FullUpdate();
+}
+
 /* Обработчик событий inkview. par1/par2 для тапа — координаты x/y (контракт
  * классических событий EVT_POINTERDOWN/UP из SDK; multi-touch (GetTouchInfoI)
  * не нужен: приложение работает по одиночным тапам и клавишам). */
@@ -398,9 +445,15 @@ static int handler(int type, int par1, int par2)
             lua_pop(G_L, 2); /* старый path-строка + package */
             logmark("EVT_INIT: LuaJIT state + libs + host lib ok");
             if (luaL_dostring(G_L, "require('app')") != 0) {
-                c_log("Lua bootstrap failed: %s", lua_tostring(G_L, -1));
+                /* Текст ошибки копируем в статический буфер ДО lua_pop и
+                 * показываем на экране при EVT_SHOW (см. G_bootstrap_error). */
+                const char *err = lua_tostring(G_L, -1);
+                snprintf(G_bootstrap_errbuf, sizeof(G_bootstrap_errbuf), "%s",
+                         err ? err : "(нет текста ошибки)");
+                G_bootstrap_error = G_bootstrap_errbuf;
                 lua_pop(G_L, 1);
-                logmark("EVT_INIT: require('app') FAILED (подробности в at_sync.log)");
+                c_log("Lua bootstrap failed: %s", G_bootstrap_errbuf);
+                logmarkf("EVT_INIT: require('app') FAILED: %s", G_bootstrap_errbuf);
             } else {
                 logmark("EVT_INIT: require('app') ok");
             }
@@ -420,6 +473,10 @@ static int handler(int type, int par1, int par2)
         if (G_font) { CloseFont(G_font); G_font = NULL; }
         break;
     case EVT_SHOW:
+        if (G_bootstrap_error) {
+            draw_bootstrap_error(G_bootstrap_error);
+            break;
+        }
         logmark("EVT_SHOW: -> app.on_event");
         lua_event(type, par1, par2);
         break;
