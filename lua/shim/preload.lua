@@ -145,7 +145,22 @@ function M.install()
     end
 
     package.preload["ffi/util"] = function()
-        return { sleep = function(s) host.sleep(tonumber(s) or 0) end }
+        -- template: как KOReader ffi/util.template — %1..%9 по порядку
+        -- аргументов, %% литерально. Нужен main.lua (local T = FFIUtil.template);
+        -- тот же алгоритм продублирован в koshim/gettext.lua.
+        local function template(text, ...)
+            local args = { ... }
+            return (tostring(text or ""):gsub("%%([%d%%])", function(spec)
+                if spec == "%" then return "%" end
+                local v = args[tonumber(spec)]
+                if v == nil then return "" end
+                return tostring(v)
+            end))
+        end
+        return {
+            sleep = function(s) host.sleep(tonumber(s) or 0) end,
+            template = template,
+        }
     end
 
     package.preload["luasettings"] = function()

@@ -17,21 +17,25 @@ PocketBook прошивка
     ├── author_today_sync        ← C-хост (inkview + LuaJIT), ~70 КБ
     ├── ca-cert.pem              ← CA-бандл для curl (если положить)
     └── lua/
-        ├── app.lua              ← экраны-клей (новое, ~260 строк)
-        ├── ui.lua               ← минимальный UI поверх host.* (новое)
+        ├── app.lua              ← загрузчик: шимы → koshim → main.lua (~130 строк)
+        ├── ui.lua               ← примитивы рисования поверх host.* (новое)
         ├── shim/preload.lua     ← заменяет KOReader-модули (новое)
         │     ssl.https   → host.http_request (curl в C)
         │     ltn12       → минимальный ltn12 (sink.table → (sink, table))
         │     socketutil  → таймауты (уходят в curl через шим)
-        │     ffi/util    → sleep через host.sleep
+        │     ffi/util    → sleep через host.sleep + template
         │     luasettings → файловые настройки ("return {...}", формат KOReader)
         │     datastorage → каталоги данных приложения
         │     libs/libkoreader-lfs → host.fs_* (dir/attributes/mkdir/rmdir)
+        ├── koshim/              ← UI-слой KOReader поверх host.* (новое, 0007):
+        │     UIManager (стек виджетов), Menu (пагинация), InfoMessage,
+        │     ConfirmBox, InputDialog (клавиатура — этап 3), Trapper
+        │     (корутины), NetworkMgr, Dispatcher, gettext, device
         │
-        └── 8 модулей плагина — БЕЗ ИЗМЕНЕНИЙ (копии, sha256 совпадают):
-              ATUtils.lua, ATHTMLParser.lua, ATWebParse.lua, HTML2FB2Lib.lua,
-              AuthorTodayFB2.lua, AuthorTodayStorage.lua, AuthorTodayClient.lua,
-              ATImageConv.lua
+        └── 9 модулей плагина — БЕЗ ИЗМЕНЕНИЙ (копии, sha256 совпадают):
+              main.lua, ATUtils.lua, ATHTMLParser.lua, ATWebParse.lua,
+              HTML2FB2Lib.lua, AuthorTodayFB2.lua, AuthorTodayStorage.lua,
+              AuthorTodayClient.lua, ATImageConv.lua
 ```
 
 События: `main.c` получает колбэк inkview (`EVT_INIT/SHOW/HIDE/KEYPRESS/
