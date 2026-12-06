@@ -30,7 +30,9 @@ PocketBook прошивка
         ├── koshim/              ← UI-слой KOReader поверх host.* (новое, 0007):
         │     UIManager (стек виджетов), Menu (пагинация), InfoMessage,
         │     ConfirmBox, InputDialog (клавиатура — этап 3), Trapper
-        │     (корутины), NetworkMgr, Dispatcher, gettext, device
+        │     (корутины), NetworkMgr, Dispatcher, gettext, device,
+        │     readerui (книгу открывает системная читалка: host.open_book
+        │     = inkview OpenBook, dlsym с откатом — как iv_sleep)
         │
         └── 9 модулей плагина — БЕЗ ИЗМЕНЕНИЙ (копии, sha256 совпадают):
               main.lua, ATUtils.lua, ATHTMLParser.lua, ATWebParse.lua,

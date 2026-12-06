@@ -391,6 +391,37 @@ static int l_time(lua_State *L) { lua_pushinteger(L, (lua_Integer)time(NULL)); r
 /* host.quit() — закрыть приложение */
 static int l_quit(lua_State *L) { (void)L; CloseApp(); return 0; }
 
+/* host.open_book(path) -> boolean — открыть книгу СИСТЕМНОЙ читалкой.
+ * inkview.h: void OpenBook(int argc, char *argv[], char *origbook);
+ * канонический вызов: argv = {"@BR", path, NULL}, origbook = NULL.
+ * Через dlsym (как iv_sleep из 0006): на прошивке без символа динамический
+ * линкер сломал бы сам запуск бинаря, а так вернём false — koshim-заглушка
+ * ReaderUI кинет ошибку, и плагин покажет своё штатное «Не удалось открыть
+ * файл». Читалку НЕ сопровождаем CloseApp: прошивка сама переключает задачи;
+ * если она вернёт нас из книги, перерисовку сделает EVT_SHOW. */
+static int l_open_book(lua_State *L)
+{
+    static void (*p_open_book)(int, char **, char *) = NULL;
+    static int resolved = 0;
+    const char *path = luaL_checkstring(L, 1);
+
+    if (!resolved) {
+        resolved = 1;
+        p_open_book = (void (*)(int, char **, char *))dlsym(RTLD_DEFAULT, "OpenBook");
+        logmarkf("OpenBook: %s", p_open_book ? "dlsym ok — книги открываются системной читалкой"
+                                             : "нет в libinkview — открытие книг недоступно");
+    }
+    if (!p_open_book) { lua_pushboolean(L, 0); return 1; }
+
+    {
+        char *argv[] = { (char *)"@BR", (char *)path, NULL };
+        p_open_book(2, argv, NULL);
+    }
+    c_log("OpenBook: системная читалка запущена: %s", path);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 /* host.data_dir() -> string, host.exec_dir() -> string */
 static int l_data_dir(lua_State *L)
 {
@@ -721,6 +752,7 @@ static int handler(int type, int par1, int par2)
                     { "sleep",         l_sleep },
                     { "time",          l_time },
                     { "quit",          l_quit },
+                    { "open_book",     l_open_book },
                     { "data_dir",      l_data_dir },
                     { "exec_dir",      l_exec_dir },
                     { "log",           l_log },

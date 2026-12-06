@@ -18,10 +18,14 @@ main.lua (файл не меняется — байт-в-байт из author_to
   ui/trapper                          -> koshim/trapper.lua
   device                              -> koshim/device.lua
   ui/network/manager                  -> koshim/networkmgr.lua
-
-"apps/reader/readerui" НЕ инжектится: main.lua зовёт его под pcall и
-честно сообщает «Не удалось открыть файл» — в отдельном приложении
-читалки нет. ]]
+  apps/reader/readerui                -> koshim/readerui.lua
+                                        (ReaderUI:showReader(path) открывает
+                                        книгу СИСТЕМНОЙ читалкой через
+                                        host.open_book = inkview OpenBook;
+                                        dlsym с откатом — на прошивке без
+                                        символа error(), и main.lua под
+                                        pcall показывает штатное «Не
+                                        удалось открыть файл»)]]
 local M = {}
 
 function M.install()
@@ -48,6 +52,8 @@ function M.install()
     package.preload["device"] = function() return require("koshim.device") end
     package.preload["ui/network/manager"] =
         function() return require("koshim.networkmgr") end
+    package.preload["apps/reader/readerui"] =
+        function() return require("koshim.readerui") end
 
     -- ссылки на менеджер (виджеты закрывают себя через _uim)
     infomessage._uim = UIM
