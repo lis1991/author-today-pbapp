@@ -256,7 +256,12 @@ function app.on_event(evtype, par1, par2)
         state.screen = "home"
     elseif evtype == 23 then      -- EVT_SHOW
         draw()
-    elseif evtype == 30 then      -- EVT_POINTERDOWN (par1=x, par2=y)
+    elseif evtype == 29 then      -- EVT_POINTERUP (par1=x, par2=y). Действуем по
+                                  -- отпусканию: 29 одинаков в нумерации новых
+                                  -- прошивок (SDK 612: DOWN=30/UP=29/MOVE=31)
+                                  -- и старых (DOWN=28/UP=29/MOVE=30). Ветка
+                                  -- DOWN=30 убрана: на новых прошивках тап
+                                  -- иначе срабатывает дважды (DOWN+UP).
         handle_tap(par1, par2)
     elseif evtype == 25 then      -- EVT_KEYPRESS (par1 = IV_KEY_*)
         handle_key(par1)
