@@ -47,15 +47,26 @@
 #      его не определяет), а на glibc < 2.16 идентификатора нет вовсе —
 #      добавлены -D_GNU_SOURCE и -DCLOCK_BOOTTIME=7 (значение kernel ABI,
 #      безвредное переопределение при совпадении с заголовком).
-#   2. 'No module named jsonschema': в git-клоне mbedtls generated-файлы
-#      psa_crypto_driver_wrappers* отсутствуют, их генерирует
-#      scripts/generate_driver_wrappers.py, которому нужны Python-модули
-#      jsonschema и jinja2 — ставятся из apt (python3-jsonschema,
-#      python3-jinja2; API jsonschema.validate стабилен с 2.x).
-#   Рецепт проверен локально: make lib с теми же CFLAGS собирает все три .a,
-#   генератор отрабатывает при наличии модулей; curl-config 8.6.0
-#   --ssl-backends существует и печатает "mbedTLS" (проверено в исходнике
-#   curl-config.in + m4/curl-mbedtls.m4, ssl_msg="mbedTLS").
+#   2. 'No module named jsonschema': git-клон mbedtls требует
+#      scripts/generate_driver_wrappers.py (модули jsonschema и jinja2).
+#
+# v4 — убран apt вовсе (прогон v3 завис >30 мин на
+#   apt-get install python3-jsonschema python3-jinja2, вывод был заглушен).
+#   Разбор: в mbedtls v3.5.2 файлы psa_crypto_driver_wrappers.h и
+#   psa_crypto_driver_wrappers_no_static.c ЗАКОММИЧЕНЫ. Но правило
+#   GENERATED_WRAPPER_FILES в library/Makefile — единственное из
+#   generated-целей БЕЗ order-only-зависимости (gen_file_dep), поэтому на
+#   свежем клоне (равные таймстампы) make считает их устаревшими и запускает
+#   generate_driver_wrappers.py (импортирует jsonschema/jinja2). Лечение —
+#   `touch` обоих файлов после клона: цели становятся новее зависимостей,
+#   генератор не вызывается. Проверено на чистом клоне v3.5.2: touch ->
+#   make lib собирает libmbedcrypto/libmbedx509/libmbedtls без всяких
+#   python-модулей (все остальные generated-файлы — error.c,
+#   version_features.c, ssl_debug_helpers_generated.c — тоже закоммичены,
+#   их правила order-only, присутствующие файлы не перегенерируются).
+#   На 3rdparty-шаг добавлен
+#   timeout-minutes: 25, у apt-фолбэков шага "Install zip if missing" —
+#   сетевые таймауты Acquire::*.
 #
 # Осознанные отличия от KOReader:
 #   - LuaJIT собирается ванильный, без патчей KOReader: Lua-код плагина
@@ -135,11 +146,15 @@ jobs:
 
       - name: Install zip if missing
         run: |
+          # Сетевые таймауты: если apt когда-нибудь здесь всё же запустится,
+          # он упадёт по таймауту за ~минуту, а не зависнет на полчаса
+          # (в образе koreader/kopb zip и curl уже есть — шаг мгновенный).
+          APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
           command -v zip >/dev/null 2>&1 \
-            || { apt-get update -qq && apt-get install -y -qq zip; }
+            || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS zip; }
           # Нужен для скачивания релизного тарбола curl ниже.
           command -v curl >/dev/null 2>&1 \
-            || { apt-get update -qq && apt-get install -y -qq curl; }
+            || { apt-get update -qq $APT_OPTS && apt-get install -y -qq $APT_OPTS curl; }
 
       - name: Resolve toolchain (softfp / hardfloat)
         id: tc
@@ -207,6 +222,9 @@ jobs:
           ls "${INKVIEW_VER}/inkview.h" "${INKVIEW_VER}/libinkview.so"
 
       - name: Build zlib + mbedTLS + curl (ARM, static)
+        # Страховка от зависших сетевых операций: шаг обязан уложиться
+        # (штатно ~5-10 мин), иначе падение с внятным таймаутом.
+        timeout-minutes: 25
         env:
           CHOST: ${{ steps.tc.outputs.chost }}
           TCFLAGS: ${{ steps.tc.outputs.cflags }}
@@ -229,11 +247,18 @@ jobs:
 
           # ---- mbedTLS 3.5.2 (TLS-бекенд curl, статическая) ----
           git clone -q --depth 1 -b v3.5.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls-src
-          # В git-клоне mbedtls нет сгенерированных psa_crypto_driver_wrappers*:
-          # их создаёт scripts/generate_driver_wrappers.py, которому нужны
-          # Python-модули jsonschema и jinja2 — в образе koreader/kopb их нет.
-          apt-get update -qq && apt-get install -y -qq \
-            python3-jsonschema python3-jinja2 >/dev/null
+          # psa_crypto_driver_wrappers.h и psa_crypto_driver_wrappers_no_static.c
+          # ЗАКОММИЧЕНЫ в v3.5.2, но правило GENERATED_WRAPPER_FILES в
+          # library/Makefile — единственное из generated-целей без
+          # order-only-зависимости: на свежем клоне (равные таймстампы) make
+          # перегенерирует их через generate_driver_wrappers.py, которому
+          # нужны python-модули jsonschema+jinja2. Touch делает цели новее
+          # зависимостей — генератор не вызывается, apt не нужен вовсе.
+          # (Все остальные generated-файлы v3.5.2 — error.c, version_features.c,
+          # ssl_debug_helpers_generated.c — тоже закоммичены, и их правила
+          # order-only: присутствующие файлы не перегенерируются.)
+          touch mbedtls-src/library/psa_crypto_driver_wrappers.h \
+               mbedtls-src/library/psa_crypto_driver_wrappers_no_static.c
           # Кросс-glibc не экспортирует GNU-часть time.h: mbedtls_ms_time()
           # использует CLOCK_BOOTTIME, скрытый без _GNU_SOURCE (а на glibc
           # < 2.16 его нет вовсе). Даём и _GNU_SOURCE, и значение из kernel
