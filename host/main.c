@@ -404,7 +404,29 @@ static void lua_event(int type, int par1, int par2)
 {
     if (!G_L) return;
     lua_getglobal(G_L, "app");
-    if (!lua_istable(G_L, -1)) { lua_pop(G_L, 1); return; }
+    if (!lua_istable(G_L, -1)) {
+        /* Подстраховка от «невидимки» (0006): модуль без глобали ищем в
+         * package.loaded.app и там же фиксируем как глобаль. Если и тут
+         * нет — пишем в crash.log, больше не молчим. */
+        lua_pop(G_L, 1);
+        lua_getglobal(G_L, "package");
+        lua_getfield(G_L, -1, "loaded");
+        lua_remove(G_L, -2);
+        lua_getfield(G_L, -1, "app");
+        lua_remove(G_L, -2);
+        if (!lua_istable(G_L, -1)) {
+            static int warned = 0;
+            if (!warned) {
+                warned = 1;
+                logmarkf("LUA: модуль 'app' не найден (ни глобаль, ни "
+                         "package.loaded) — on_event(%d) пропущен", type);
+            }
+            lua_pop(G_L, 1);
+            return;
+        }
+        lua_setglobal(G_L, "app");
+        lua_getglobal(G_L, "app");
+    }
     lua_getfield(G_L, -1, "on_event");
     if (!lua_isfunction(G_L, -1)) { lua_pop(G_L, 2); return; }
     lua_pushinteger(G_L, type);
@@ -600,7 +622,12 @@ static int handler(int type, int par1, int par2)
             }
             lua_pop(G_L, 2); /* старый path-строка + package */
             logmark("EVT_INIT: LuaJIT state + libs + host lib ok");
-            if (luaL_dostring(G_L, "require('app')") != 0) {
+            /* "app = require('app')", НЕ просто require('app'): app.lua
+             * объявляет local app = {} ... return app — глобали не создаёт,
+             * а lua_event() ищет ГЛОБАЛЬНУЮ 'app'. До 0006 все on_event
+             * молча пропускались («приложение-невидимка»: ни set_font,
+             * ни draw, ни ошибок — лог сеанса 2001 и все до него). */
+            if (luaL_dostring(G_L, "app = require('app')") != 0) {
                 /* Текст ошибки копируем в статический буфер ДО lua_pop и
                  * показываем на экране при EVT_SHOW (см. G_bootstrap_error). */
                 const char *err = lua_tostring(G_L, -1);
@@ -611,11 +638,10 @@ static int handler(int type, int par1, int par2)
                 c_log("Lua bootstrap failed: %s", G_bootstrap_errbuf);
                 logmarkf("EVT_INIT: require('app') FAILED: %s", G_bootstrap_errbuf);
             } else {
-                logmark("EVT_INIT: require('app') ok");
+                logmark("EVT_INIT: require('app') ok, глобаль 'app' выставлена");
             }
-            /* Прокинуть EVT_INIT в Lua (раньше НЕ вызывалось: ui.init() не
-             * выполнялся, шрифт не ставился, EVT_SHOW уходил в luaL_error
-             * "шрифт не задан" — пустой экран). Ошибки ловит pcall. */
+            /* Прокинуть EVT_INIT в Lua. Ошибки on_event ловит pcall:
+             * LUA ERROR в crash.log + текст на экране (0005). */
             lua_event(type, par1, par2);
             logmark("EVT_INIT: app.on_event(21) done");
         } else {
