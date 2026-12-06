@@ -54,9 +54,9 @@ pb: | $(APP_NAME)
 	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288> (или используйте docker-образ из форка pocketbook-coolreader)"; exit 1; }
 	@echo "OK"
 
-$(APP_NAME): host/main.c host/http.c host/inkview_stub.h
+$(APP_NAME): host/main.c host/http.c host/crashlog.c host/inkview_stub.h
 	@test -n "$(PBSDK)" || { echo "ОШИБКА: укажите PBSDK=<путь к SDK-B288>"; exit 1; }
-	$(CC) $(CFLAGS) host/main.c host/http.c $(LDFLAGS)
+	$(CC) $(CFLAGS) host/main.c host/http.c host/crashlog.c $(LDFLAGS)
 	@echo "OK: $(APP_NAME) собран"
 
 # LuaJIT 2.1 для ARM: стандартная кросс-сборка LuaJIT (HOST_CC — хостовый gcc).
@@ -93,7 +93,7 @@ package: $(APP_NAME)
 desktop-check:
 	gcc -fsyntax-only -std=gnu99 -Wall -DAT_HOST_DESKTOP \
 		-DAT_DEFAULT_DATA_DIR="\"$(DATA_DIR)\"" -DAT_APP_DIR="\"/mnt/ext1/$(APP_DIR)\"" \
-		-I$(LUAJIT_INC) -I$(CURL_INC) host/main.c host/http.c
+		-I$(LUAJIT_INC) -I$(CURL_INC) host/main.c host/http.c host/crashlog.c
 	@echo "OK: синтаксис C-хоста корректен"
 
 clean:

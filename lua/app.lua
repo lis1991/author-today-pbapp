@@ -133,16 +133,50 @@ local function wifi_unavailable()
         .. "«Wi-Fi + библиотека» снова.")
 end
 
+--[[ Текст экрана «Ошибка входа». Если куки уже импортированы, вариант
+«положите cookies.txt» только путает (файл есть, но сессия не та) — тогда
+просим выгрузить куки заново. Формат settings/author_today.lua указываем
+полностью: формат KOReader-LuaSettings, файл целиком «return {...}». ]]
+local function auth_error_message(auth)
+    local jar = Client:_loadCookies()[Client.WEB_JAR_KEY]
+    if jar and next(jar) then
+        return auth.error ..
+            "\n\nКуки импортированы, но сессия не подтвердилась." ..
+            "\nВыгрузите куки ЗАНОВО из браузера, где выполнен вход" ..
+            " на author.today (нужна кука LoginCookie)," ..
+            " и положите файл cookies.txt в " .. host.data_dir()
+    end
+    return auth.error ..
+        "\n\nКак войти — любой из двух способов." ..
+        "\n1) Куки: в браузере со входом на author.today выгрузите куки" ..
+        " (Netscape или JSON), файл cookies.txt положите в " .. host.data_dir() ..
+        "\n2) Логин и пароль: создайте файл " .. host.data_dir() ..
+        "/settings/author_today.lua с содержимым:" ..
+        '\nreturn { login = "ваш_логин", password = "ваш_пароль" }'
+end
+
 local function fetch_library()
     host.hourglass(true)
     local ok, err = pcall(function()
         local auth = Client:ensureAuth()
         if not auth.ok then
+            -- ensureAuth проверяет куки ТОЛЬКО когда web_mode уже выставлен
+            -- (его ставит успешный checkWebSession), поэтому сразу после
+            -- импорта cookies.txt он падает в «Нет активного входа», не
+            -- попытавшись сессию. Проверяем по импортированным кукам явно —
+            -- как плагин KOReader после импорта jar.
+            local jar = Client:_loadCookies()[Client.WEB_JAR_KEY]
+            if jar and next(jar) then
+                host.log("checkWebSession по импортированным кукам…")
+                local check = Client:checkWebSession()
+                host.log("checkWebSession:", check.ok and "ok" or tostring(check.error))
+                if check.ok then auth = { ok = true, user = check.user } end
+            end
+        end
+        if not auth.ok then
+            host.log("auth error:", tostring(auth.error))
             host.hourglass(false)
-            show_message("Ошибка входа", auth.error ..
-                "\n\nКак войти: положите файл cookies.txt (выгрузка кук из браузера) в " ..
-                host.data_dir() .. " — либо укажите login/password в " ..
-                host.data_dir() .. "/settings/author_today.lua")
+            show_message("Ошибка входа", auth_error_message(auth))
             return
         end
         state.user = auth.user
@@ -157,6 +191,7 @@ local function fetch_library()
         host.hourglass(false)
 
         if not result.ok then
+            host.log("library error:", tostring(result.error))
             show_message("Ошибка библиотеки", result.error or "неизвестная ошибка")
             return
         end
@@ -255,9 +290,13 @@ local function try_import_cookies()
     if not text or text == "" then return end
     local result = Client:importCookieJar(text)
     if result.ok then
-        os.remove(path)
-        os.rename(dir .. "/cookies.txt", dir .. "/cookies.imported")
-        host.log("cookie jar imported:", tostring(result.count), "cookies")
+        -- Файл НЕ удаляем: раньше после импорта cookies.txt стирали, и при
+        -- ошибке авторизации сообщение снова просило файл — получался цикл
+        -- «скопировал — удалили — скопируй ещё раз». Jar уже в настройках,
+        -- оригинал переименовываем: копия остаётся как cookies.imported.
+        os.rename(path, dir .. "/cookies.imported")
+        host.log("cookie jar imported:", tostring(result.count),
+            "cookies (cookies.txt -> cookies.imported)")
     else
         host.log("cookie import failed:", tostring(result.error))
     end
@@ -291,9 +330,13 @@ local function handle_tap(x, y)
             show_message("О приложении",
                 "Author.Today Sync — автономная сборка плагина author_today.koplugin " ..
                 "(Lua-модули без изменений) на inkview-хосте с LuaJIT.\n\n" ..
-                "Данные: " .. host.data_dir() ..
-                "\nНастройки: settings/author_today.lua" ..
-                "\nКуки: положите cookies.txt в " .. host.data_dir())
+                "Данные и журнал: " .. host.data_dir() ..
+                "\nЖурнал один: atsync.log в этой папке." ..
+                "\nОтладка: создайте в ней пустой файл debug — журнал станет подробным." ..
+                "\nКуки: cookies.txt импортируется при запуске (копия: cookies.imported)." ..
+                "\nЛогин/пароль: settings/author_today.lua," ..
+                " return { login = \"...\", password = \"...\" }" ..
+                "\nКниги: " .. Storage:getDownloadFolder())
         elseif index == 3 then
             host.quit()
         end

@@ -1,12 +1,15 @@
 /*
- * crashlog.c — аварийный журнал этапа запуска: /mnt/ext1/atsync-crash.log
+ * crashlog.c — ОБЩИЙ журнал приложения: <папка данных>/atsync.log
+ * (по умолчанию /mnt/ext1/atsync/atsync.log).
  *
- * Зачем: на устройстве stderr приложения никуда не пишется, а прошивка при
- * падении показывает только «Crash». Чтобы увидеть, ДОЖИВАЕТ ЛИ бинарь до
- * main() и где именно умирает, журнал пишет вехи старта (logmark) и ловит
- * сигналы (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT) с адресом.
+ * Раньше журналов было два и в разных местах: /mnt/ext1/atsync-crash.log
+ * (вехи старта, CRASH, подробный режим debug) и <data_dir>/at_sync.log
+ * (строки host.log из Lua). Теперь всё пишется в ОДИН файл atsync.log в
+ * папке данных: вехи старта (logmark), "CRASH: signal…", подробный
+ * debug-лог событий и строки host.log из Lua.
  *
- * Трактовка после прогона на устройстве:
+ * Зачем журнал: на устройстве stderr приложения никуда не пишется, а
+ * прошивка при падении показывает только «Crash». По файлу видно:
  *   - файла нет вовсе          -> бинарь не дошёл до main(): ошибка загрузки
  *                                 (нет библиотеки/символа или не та ABI —
  *                                 попробовать сборку другой цели: softfp/hardfloat);
@@ -16,20 +19,54 @@
  *   - "require('app') FAILED: <текст>" — ошибка Lua-инициализации; тот же
  *                                 текст выводится и на экран устройства.
  *
- * Путь выбран /mnt/ext1 — он виден по USB как корень накопителя. Пишем
- * append-ом через open/write/close (без stdio-буферов), чтобы журнал
- * сохранялся даже при падении.
+ * Папка данных создаётся при необходимости (mkdir), файл ведётся append-ом
+ * через open/write/close (без stdio-буферов), чтобы журнал сохранялся даже
+ * при падении. При старте журнал больше ~1 МБ обрезается: append-ный файл
+ * иначе растёт бесконечно.
  */
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
-#ifndef CRASHLOG_PATH
-#define CRASHLOG_PATH "/mnt/ext1/atsync-crash.log"
+#ifndef AT_DEFAULT_DATA_DIR
+#define AT_DEFAULT_DATA_DIR "/mnt/ext1/atsync"
 #endif
+#ifndef ATSYNC_LOG_NAME
+#define ATSYNC_LOG_NAME "atsync.log"
+#endif
+#define ATSYNC_LOG_CAP (1024L * 1024L) /* обрезать журнал, если он больше */
+
+/* Кэш полного пути: заполняется в crashlog_install() ДО любых событий,
+ * обработчик сигналов и host.log пользуются только готовой строкой. */
+static char g_log_path[1200] = {0};
+
+/* Полный путь общего журнала (используется и main.c: host.log). */
+const char *crashlog_path(void)
+{
+    return g_log_path[0] ? g_log_path : ATSYNC_LOG_NAME;
+}
+
+static void build_log_path(void)
+{
+    const char *dir = getenv("AT_DATA_DIR");
+    if (!dir || !dir[0]) dir = AT_DEFAULT_DATA_DIR;
+    mkdir(dir, 0755); /* EEXIST, если папка уже есть — не важно */
+    snprintf(g_log_path, sizeof(g_log_path), "%s/%s", dir, ATSYNC_LOG_NAME);
+}
+
+static void cap_log_size(void)
+{
+    struct stat st;
+    if (stat(g_log_path, &st) != 0 || st.st_size <= ATSYNC_LOG_CAP) return;
+    int fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
 
 static void wl(int fd, const char *s)
 {
@@ -40,7 +77,7 @@ static void wl(int fd, const char *s)
 static void crash_sig(int sig, siginfo_t *si, void *uc)
 {
     (void)uc;
-    int fd = open(CRASHLOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(crashlog_path(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         char buf[128];
         /* snprintf на простых форматах без float — практика отладочных
@@ -55,6 +92,8 @@ static void crash_sig(int sig, siginfo_t *si, void *uc)
 
 void crashlog_install(void)
 {
+    build_log_path();
+    cap_log_size();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = crash_sig;
@@ -68,7 +107,7 @@ void crashlog_install(void)
 
 void logmark(const char *msg)
 {
-    int fd = open(CRASHLOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(crashlog_path(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     wl(fd, msg);
     wl(fd, "\n");

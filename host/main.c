@@ -56,8 +56,10 @@
 /* HTTP-биндинг из http.c (curl) */
 int l_http_request(lua_State *L);
 
-/* Аварийный журнал запуска (crashlog.c): /mnt/ext1/atsync-crash.log */
+/* Общий журнал приложения (crashlog.c): <папка данных>/atsync.log — в нём
+ * и вехи старта/CRASH/подробный debug, и строки host.log (c_log ниже). */
 void crashlog_install(void);
+const char *crashlog_path(void);
 void logmark(const char *msg);
 void logmarkf(const char *fmt, ...);
 
@@ -70,7 +72,6 @@ void logmarkf(const char *fmt, ...);
 #ifndef AT_APP_DIR
 #define AT_APP_DIR "/mnt/ext1/applications/atsync"
 #endif
-#define AT_LOG_NAME "at_sync.log"
 
 static lua_State *G_L = NULL;
 static ifont *G_font = NULL;
@@ -81,8 +82,8 @@ static char G_bootstrap_errbuf[512] = {0};
 static const char *G_bootstrap_error = NULL;
 /* Текст ошибки ПОСЛЕДНЕГО on_event под pcall. Ошибка отрисовки невидима
  * ни на экране (draw умирает до host.update — e-ink не обновляется,
- * «ничего не появляется»), ни в crash.log (раньше писали только в
- * at_sync.log). Теперь дублируем в crash.log и ПОКАЗЫВАЕМ на экране
+ * «ничего не появляется»), ни в журнале (раньше host.log писал в отдельный
+ * at_sync.log, теперь файл один). Дублируем в atsync.log и ПОКАЗЫВАЕМ на экране
  * при следующей попытке отрисовки (лог 2026-12-06, сеанс 1647). */
 static char G_lua_errbuf[512] = {0};
 static const char *G_lua_error = NULL;
@@ -94,13 +95,14 @@ static const char *G_lua_error = NULL;
 static void c_log(const char *fmt, ...)
 {
     FILE *f;
-    char path[1200];
     va_list ap;
     time_t now = time(NULL);
     char stamp[32];
 
-    snprintf(path, sizeof(path), "%s/%s", getenv("AT_DATA_DIR") ? getenv("AT_DATA_DIR") : AT_DEFAULT_DATA_DIR, AT_LOG_NAME);
-    f = fopen(path, "a");
+    /* ОДИН общий журнал: тот же файл, что вехи старта/CRASH (crashlog.c).
+     * Раньше host.log писал в отдельный at_sync.log — искали проблему
+     * в двух файлах в разных папках, теперь журнал один: atsync.log. */
+    f = fopen(crashlog_path(), "a");
     if (!f) return;
     strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
     fprintf(f, "%s ", stamp);
@@ -126,7 +128,7 @@ static void mkdirs(const char *path)
     mkdir(buf, 0755);
 }
 
-/* Одноразовый дамп каталогов шрифтов в crash.log: если ни одно имя не
+/* Одноразовый дамп каталогов шрифтов в общий журнал: если ни одно имя не
  * открылось, из следующего лога будет видно, какие шрифты есть вообще. */
 static void scan_and_log_fonts(void)
 {
@@ -156,7 +158,7 @@ static void scan_and_log_fonts(void)
  * applications/atsync/ (рядом каталог с Lua-кодом). Раньше брали только
  * dirname (/mnt/ext1/applications) — package.path смотрел на уровень ВЫШЕ
  * каталога с Lua, и require('app') на устройстве не находил модули
- * ("Crash" при запуске, см. atsync-crash.log). */
+ * ("Crash" при запуске, см. журнал atsync.log). */
 static void exec_dir_of(char *out, size_t n)
 {
     char exe[1024];
@@ -210,7 +212,7 @@ static int l_invert_area(lua_State *L)
 /* host.set_font(name, size) — aa=1 (сглаживание), как в стандартных примерах SDK.
  * Если имя не открылось, пробуем типовые прошивочные (на U632.6.11 набор
  * шрифтов может отличаться — подозреваемая причина «белого экрана»), при
- * полном провале дампим список шрифтов устройства в crash.log. */
+ * полном провале дампим список шрифтов устройства в журнал atsync.log. */
 static int l_set_font(lua_State *L)
 {
     static const char *fallbacks[] = { "Liberation", "LiberationMono",
@@ -265,7 +267,7 @@ static int l_update(lua_State *L)
 {
     const char *mode = luaL_optstring(L, 1, "full");
     /* След «отрисовка дошла до обновления e-ink»: если этой строки в
-     * crash.log нет, draw() умер раньше — ищем LUA ERROR выше по логу. */
+     * журнала нет, draw() умер раньше — ищем LUA ERROR выше по логу. */
     logmarkf("DRAW: host.update(%s)", mode);
     if (strcmp(mode, "partial") == 0)
         PartialUpdate(0, 0, ScreenWidth(), ScreenHeight());
@@ -352,7 +354,7 @@ static int l_data_dir(lua_State *L)
 }
 static int l_exec_dir(lua_State *L) { lua_pushstring(L, G_exec_dir); return 1; }
 
-/* host.log(...) — строка в at_sync.log */
+/* host.log(...) — строка в общий журнал atsync.log */
 static int l_log(lua_State *L)
 {
     int n = lua_gettop(L), i;
@@ -445,7 +447,7 @@ static void lua_event(int type, int par1, int par2)
     if (!lua_istable(G_L, -1)) {
         /* Подстраховка от «невидимки» (0006): модуль без глобали ищем в
          * package.loaded.app и там же фиксируем как глобаль. Если и тут
-         * нет — пишем в crash.log, больше не молчим. */
+         * нет — пишем в общий журнал atsync.log, больше не молчим. */
         lua_pop(G_L, 1);
         lua_getglobal(G_L, "package");
         lua_getfield(G_L, -1, "loaded");
@@ -475,7 +477,7 @@ static void lua_event(int type, int par1, int par2)
         snprintf(G_lua_errbuf, sizeof(G_lua_errbuf), "Ошибка Lua on_event(%d):\n%s",
                  type, err ? err : "(нет текста)");
         G_lua_error = G_lua_errbuf;
-        logmarkf("LUA ERROR %s", G_lua_errbuf); /* crash.log: ошибка видима */
+        logmarkf("LUA ERROR %s", G_lua_errbuf); /* журнал: ошибка видима */
         lua_pop(G_L, 1);
     }
     lua_pop(G_L, 1); /* app */
@@ -483,7 +485,7 @@ static void lua_event(int type, int par1, int par2)
 
 /* Диагностика "тапы не доходят": состояние задачи и ввода. Все функции —
  * из libinkview (объявлены в inkview.h 612, стабильно есть и в новых
- * прошивках). Строки попадают в atsync-crash.log. */
+ * прошивках). Строки попадают в общий журнал atsync.log. */
 static void log_task_state(const char *when)
 {
     int cur = GetCurrentTask();
@@ -549,7 +551,7 @@ static void draw_bootstrap_error(const char *err)
     if (f) {
         SetFont(f, 0x000000);
         DrawTextRect(10, 10, ScreenWidth() - 20, ScreenHeight() / 3,
-                     (char *)"Ошибка загрузки Lua (лог: at_sync.log):", ALIGN_LEFT);
+                     (char *)"Ошибка загрузки Lua (журнал: atsync.log):", ALIGN_LEFT);
         DrawTextRect(10, ScreenHeight() / 3, ScreenWidth() - 20,
                      ScreenHeight() - ScreenHeight() / 3 - 20,
                      (char *)err, ALIGN_LEFT);
@@ -559,7 +561,7 @@ static void draw_bootstrap_error(const char *err)
 }
 
 /* Режим отладки: файл <data_dir>/debug (по умолчанию
- * /mnt/ext1/author_today_sync/debug) существует — в atsync-crash.log пишется
+ * /mnt/ext1/author_today_sync/debug) существует — в общий журнал atsync.log пишется
  * ПОЛНЫЙ поток (каждое событие, дампы списков задач). Файла нет — только
  * жизненный цикл и диагностика: main/INIT/SHOW/FOREGROUND/BACKGROUND/EXIT,
  * FONT:, DRAW:, LUA ERROR, crash-backtrace. Флаг проверяется один раз. */
@@ -699,7 +701,7 @@ static int handler(int type, int par1, int par2)
                 logmark("EVT_INIT: require('app') ok, глобаль 'app' выставлена");
             }
             /* Прокинуть EVT_INIT в Lua. Ошибки on_event ловит pcall:
-             * LUA ERROR в crash.log + текст на экране (0005). */
+             * LUA ERROR в журнал atsync.log + текст на экране (0005). */
             lua_event(type, par1, par2);
             logmark("EVT_INIT: app.on_event(21) done");
         } else {
@@ -782,7 +784,7 @@ int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
     /* Диагностика "Crash" на устройстве: вехи старта + сигнальные
-     * обработчики -> /mnt/ext1/atsync-crash.log (см. crashlog.c).
+     * обработчики -> <папка данных>/atsync.log (см. crashlog.c).
      * Файла нет вовсе = бинарь не дошёл до main() (ошибка загрузки). */
     logmark("main: enter");
     crashlog_install();
