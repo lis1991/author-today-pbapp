@@ -1,8 +1,10 @@
 --[[
 ui.lua — минимальный immediate-mode UI поверх C-хоста "host".
 Никаких виджетов: приложение рисует экран по требованию (app.draw()) и
-разбирает тапы по координатам (app.on_pointer). Э-экран: полная перерисовка
-(FullUpdate) после каждого перехода, partial — для мелких изменений.
+разбирает тапы по координатам. Э-экран: полная перерисовка (FullUpdate).
+
+Хит-зоны: строки списка (ui.list, высота 2 шрифта) и кнопка в футере
+(ui.footer_bar, треть ширины экрана) — размер «под палец».
 
 Константы ALIGN_*/VALIGN_* совпадают с inkview.h:
   ALIGN_LEFT=1, ALIGN_CENTER=2, ALIGN_RIGHT=4, ALIGN_FIT=8,
@@ -20,10 +22,10 @@ local ui = {
 }
 
 local font_name = "Liberation"
--- Базовый размер шрифта — от высоты экрана: PB Era (1264x1680, ~300 dpi)
--- получает ~52 px (текст ~4.4 мм — читабельно), старшие/меньшие экраны —
--- пропорционально. Фиксируется настройкой font_size в
--- <data_dir>/settings/author_today.lua.
+local font_size = nil
+-- Базовый размер шрифта — от высоты экрана: PB Era (~300 dpi) получает
+-- 45-52 px, меньшие экраны — пропорционально. Фиксируется настройкой
+-- font_size в <data_dir>/settings/author_today.lua.
 local function default_font_size()
     return math.max(34, math.min(60, math.floor(host.screen_height() / 32)))
 end
@@ -52,19 +54,47 @@ function ui.header(title, subtitle)
     local w = ui.W()
     host.fill_area(0, 0, w, ui.HEADER_H, ui.LIGHT)
     host.fill_area(0, ui.HEADER_H, w, 2, ui.DARK)
-    host.draw_text(ui.MARGIN, 0, w - 2 * ui.MARGIN, ui.HEADER_H,
-        title, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
     if subtitle and subtitle ~= "" then
-        host.draw_text(ui.MARGIN, ui.HEADER_H + 2, w - 2 * ui.MARGIN,
-            host.font_height() + 6, subtitle, ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.GRAY)
+        -- заголовок слева, подзаголовок справа, оба ВНУТРИ шапки:
+        -- раньше подзаголовок рисовался ниже шапки и ложился поверх
+        -- первой строки body («двоение» текста)
+        local tw = math.floor(w * 0.55)
+        host.draw_text(ui.MARGIN, 0, tw - ui.MARGIN, ui.HEADER_H,
+            title, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
+        host.draw_text(tw, 0, w - tw - ui.MARGIN, ui.HEADER_H,
+            subtitle, ui.ALIGN_RIGHT + ui.VALIGN_MIDDLE, ui.GRAY)
+    else
+        host.draw_text(ui.MARGIN, 0, w - 2 * ui.MARGIN, ui.HEADER_H,
+            title, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
     end
 end
 
-function ui.footer(text)
+--[[ Футер с кнопкой слева (button_text: «Назад»/«Отмена») и пояснением
+справа. Кнопка — треть ширины экрана, чтобы попадал палец.
+Возвращает хит-зоны: { { x0=0, x1=bw, y0, y1, id=1 } } или {}. ]]
+function ui.footer_bar(button_text, info_text)
     local w, h = ui.W(), ui.H()
-    host.fill_area(0, h - ui.FOOTER_H, w, ui.FOOTER_H, ui.LIGHT)
-    host.draw_text(ui.MARGIN, h - ui.FOOTER_H, w - 2 * ui.MARGIN, ui.FOOTER_H,
-        text or "", ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.DARK)
+    local y0 = h - ui.FOOTER_H
+    host.fill_area(0, y0, w, ui.FOOTER_H, ui.LIGHT)
+    if button_text and button_text ~= "" then
+        local bw = math.floor(w / 3)
+        host.fill_area(ui.MARGIN, y0 + 4, bw - ui.MARGIN, ui.FOOTER_H - 8, ui.PAPER)
+        host.draw_text(ui.MARGIN, y0 + 4, bw - ui.MARGIN, ui.FOOTER_H - 8,
+            button_text, ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
+        if info_text and info_text ~= "" then
+            host.draw_text(bw + ui.MARGIN, y0, w - bw - 2 * ui.MARGIN, ui.FOOTER_H,
+                info_text, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.DARK)
+        end
+        return { { x0 = 0, x1 = bw, y0 = y0, y1 = h, id = 1 } }
+    end
+    host.draw_text(ui.MARGIN, y0, w - 2 * ui.MARGIN, ui.FOOTER_H,
+        info_text or "", ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.DARK)
+    return {}
+end
+
+--[[ Простой футер без кнопок. ]]
+function ui.footer(text)
+    return ui.footer_bar(nil, text)
 end
 
 --[[ Список строк в области body.

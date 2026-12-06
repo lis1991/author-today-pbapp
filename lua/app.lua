@@ -4,15 +4,16 @@ inkview-хост + LuaJIT). Логика целиком из плагина auth
 AuthorTodayClient/AuthorTodayStorage/AuthorTodayFB2/ATWebParse/ATUtils
 используются БЕЗ ИЗМЕНЕНИЙ; здесь только экраны-клей на lua/ui.lua.
 
-Возможности v1:
-  - вход по файлу кук (data_dir/cookies.txt, выгрузка из браузера) или
-    логин+пароль из настроек (настройки: data_dir/settings/author_today.lua);
-  - Wi-Fi по требованию (host.net_connect -> EVT_NET_CONNECTED);
-  - список библиотеки (cookie-режим: страницы сайта; token: user-library-diff);
-  - скачивание книги: готовая FB2 с сервера (downloadWorkFB2, без картинок) ->
-    download_folder (настройка download_folder или data_dir/author.today);
-  - сборка FB2 из глав (этап 2) в v1 НЕ реализована — сервер не отдал файл,
-    приложение покажет ошибку плагина.
+Навигация — как в плагине, кнопками НА ЭКРАНЕ: в футере каждого экрана,
+кроме домашнего, есть «Назад»/«Отмена»; на экране сообщения назад возвращает
+и тап по тексту. Аппаратная клавиша Back — только запасной вариант (на части
+устройств её нет).
+
+Wi-Fi: тап по «Wi-Fi + библиотека» показывает экран «Подключение…» с кнопкой
+«Отмена» (NetConnect может открыть системный диалог прошивки — его
+подтверждает пользователь). Дальше:
+  EVT_NET_CONNECTED (256)    -> загрузка библиотеки;
+  EVT_NET_DISCONNECTED (257) -> сообщение «Wi-Fi недоступен».
 ]]
 
 local host = require("host")
@@ -26,18 +27,18 @@ local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
 local FB2 = require("AuthorTodayFB2")
 
--- коды клавиш из inkview.h (IV_KEY_*)
-local KEY_OK, KEY_MENU, KEY_PREV, KEY_NEXT, KEY_HOME, KEY_BACK =
-    0x0a, 0x17, 0x18, 0x19, 0x1a, 0x1b
+local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 
 local app = {}
 local state = {
-    screen = "home",      -- home | list | message
+    screen = "home",      -- home | list | message | connecting
     message = nil,        -- { title, text }
-    rows = nil,           -- хит-зоны текущего списка
+    rows = nil,           -- хит-зоны строк списка (ui.list)
+    footer = nil,         -- хит-зоны кнопок футера (ui.footer_bar)
     works = nil,          -- список книг библиотеки
     user = nil,           -- { name, login }
     busy = false,
+    connecting = false,
 }
 
 -- ------------------------------------------------------------------
@@ -46,14 +47,15 @@ local state = {
 
 local function draw_home()
     ui.clear()
-    ui.header("Author.Today Sync", state.user and ("Вход: " .. tostring(state.user.name)) or "Нет активного входа")
+    ui.header("Author.Today Sync",
+        state.user and ("Вход: " .. tostring(state.user.name)) or "Нет активного входа")
     local items = {
         { text = "Wi-Fi + библиотека", highlight = true },
         { text = "О приложении" },
         { text = "Выход" },
     }
     state.rows = ui.list(items, ui.HEADER_H + 8, ui.H() - ui.FOOTER_H)
-    ui.footer("тап по пункту; выход — ключ Back")
+    state.footer = ui.footer_bar(nil, "тап по пункту")
     host.update("full")
 end
 
@@ -70,7 +72,8 @@ local function draw_list()
     end
     if #items == 0 then items = { { text = "Библиотека пуста", color = ui.GRAY } } end
     state.rows = ui.list(items, ui.HEADER_H + 8, ui.H() - ui.FOOTER_H)
-    ui.footer(string.format("книг: %d; тап — скачать FB2; Back — назад", #items))
+    state.footer = ui.footer_bar("Назад",
+        string.format("книг: %d; тап — скачать FB2", #items))
     host.update("full")
 end
 
@@ -78,7 +81,20 @@ local function draw_message()
     ui.clear()
     ui.header(state.message.title or "Сообщение")
     ui.text(state.message.text)
-    ui.footer("Back — назад")
+    state.rows = nil
+    state.footer = ui.footer_bar("Назад", "или тап по тексту")
+    host.update("full")
+end
+
+local function draw_connecting()
+    ui.clear()
+    ui.header("Wi-Fi", "подключение…")
+    ui.text("Подключаюсь к сети…\n\n"
+        .. "Если прошивка покажет диалог Wi-Fi — подтвердите его.\n\n"
+        .. "Когда сеть будет готова, откроется библиотека. "
+        .. "Если подключиться не удастся, появится сообщение об ошибке.")
+    state.rows = nil
+    state.footer = ui.footer_bar("Отмена", "")
     host.update("full")
 end
 
@@ -86,19 +102,38 @@ local function draw()
     if state.screen == "home" then draw_home()
     elseif state.screen == "list" then draw_list()
     elseif state.screen == "message" then draw_message()
+    elseif state.screen == "connecting" then draw_connecting()
     else draw_home() end
 end
 
-local function show_message(title, text, back_to_home)
+local function go_home()
+    state.screen = "home"
+    draw()
+end
+
+local function show_message(title, text)
     state.message = { title = title, text = text }
     state.screen = "message"
-    state.back_home = back_to_home ~= false
     draw()
 end
 
 -- ------------------------------------------------------------------
--- Логика: сеть, библиотека, скачивание
+-- Wi-Fi и загрузка данных
 -- ------------------------------------------------------------------
+
+local function start_wifi()
+    state.connecting = true
+    state.screen = "connecting"
+    draw()                       -- feedback ДО блокирующего NetConnect
+    local rc = host.net_connect()
+    host.log("net_connect rc:", rc)
+end
+
+local function cancel_wifi()
+    state.connecting = false
+    host.net_disconnect()
+    go_home()
+end
 
 local function fetch_library()
     host.hourglass(true)
@@ -209,22 +244,33 @@ end
 -- События от inkview
 -- ------------------------------------------------------------------
 
-local function handle_tap(_x, y)
+local function handle_tap(x, y)
     if state.busy then return end
+    -- 1) футер: кнопки «Назад»/«Отмена»
+    if y >= ui.H() - ui.FOOTER_H then
+        for _, z in ipairs(state.footer or {}) do
+            if x >= z.x0 and x <= z.x1 and y >= z.y0 and y <= z.y1 then
+                if state.screen == "connecting" then cancel_wifi() else go_home() end
+                return
+            end
+        end
+        return
+    end
+    -- 2) экран сообщения: тап по тексту тоже возвращает (как InfoMessage)
+    if state.screen == "message" then go_home() return end
+    -- 3) строки списка
     local index = ui.hit_row(state.rows or {}, y)
     if not index then return end
     if state.screen == "home" then
         if index == 1 then
-            host.log("connecting wi-fi")
-            host.net_connect()
+            start_wifi()
         elseif index == 2 then
             show_message("О приложении",
                 "Author.Today Sync — автономная сборка плагина author_today.koplugin " ..
                 "(Lua-модули без изменений) на inkview-хосте с LuaJIT.\n\n" ..
                 "Данные: " .. host.data_dir() ..
                 "\nНастройки: settings/author_today.lua" ..
-                "\nКуки: положите cookies.txt в " .. host.data_dir(),
-                false)
+                "\nКуки: положите cookies.txt в " .. host.data_dir())
         elseif index == 3 then
             host.quit()
         end
@@ -236,12 +282,9 @@ end
 
 local function handle_key(code)
     if code == KEY_BACK or code == KEY_HOME then
-        if state.screen == "home" then
-            host.quit()
-        else
-            state.screen = "home"
-            draw()
-        end
+        if state.screen == "home" then host.quit()
+        elseif state.screen == "connecting" then cancel_wifi()
+        else go_home() end
     end
 end
 
@@ -256,20 +299,25 @@ function app.on_event(evtype, par1, par2)
         state.screen = "home"
     elseif evtype == 23 then      -- EVT_SHOW
         draw()
-    elseif evtype == 29 then      -- EVT_POINTERUP (par1=x, par2=y). Действуем по
-                                  -- отпусканию: 29 одинаков в нумерации новых
-                                  -- прошивок (SDK 612: DOWN=30/UP=29/MOVE=31)
-                                  -- и старых (DOWN=28/UP=29/MOVE=30). Ветка
-                                  -- DOWN=30 убрана: на новых прошивках тап
-                                  -- иначе срабатывает дважды (DOWN+UP).
+    elseif evtype == 29 then      -- EVT_POINTERUP (par1=x, par2=y). 29 одинаков
+                                  -- в нумерации новых (DOWN=30/UP=29) и старых
+                                  -- (DOWN=28/UP=29) прошивок.
         handle_tap(par1, par2)
     elseif evtype == 25 then      -- EVT_KEYPRESS (par1 = IV_KEY_*)
         handle_key(par1)
     elseif evtype == 256 then     -- EVT_NET_CONNECTED
         host.log("app: net connected")
+        state.connecting = false
         fetch_library()
     elseif evtype == 257 then     -- EVT_NET_DISCONNECTED
         host.log("app: net disconnected")
+        if state.connecting then
+            state.connecting = false
+            show_message("Wi-Fi недоступен",
+                "Подключиться к сети не удалось.\n\n"
+                .. "Включите Wi-Fi в настройках читалки и нажмите "
+                .. "«Wi-Fi + библиотека» снова.")
+        end
     elseif evtype == 22 then      -- EVT_EXIT
         host.log("app: exit")
     end
