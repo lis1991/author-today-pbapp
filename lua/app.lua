@@ -16,6 +16,7 @@ fetch_library, download_book) удалены — их заменило меню 
 ]]
 local host = require("host")
 local ui = require("ui")
+local Refresh = require("koshim.refresh") -- e-ink: полный обнов каждый 20-й экран
 
 local shims = require("shim.preload")
 shims.install()
@@ -78,7 +79,7 @@ local function draw_home()
         { text = "Выход" },
     }, ui.HEADER_H + 8, ui.H() - ui.FOOTER_H)
     ui.footer_bar(nil, "меню то же, что в KOReader")
-    host.update("full")
+    Refresh.after_paint()
 end
 UIM.paint_home = draw_home
 
@@ -159,6 +160,10 @@ function app.on_event(evtype, par1, par2)
         plugin:init()
         draw_home()
     elseif evtype == 23 then      -- EVT_SHOW
+        -- старт приложения / возврат из сна, системной читалки или
+        -- клавиатуры: экран мог быть искажён чужой отрисовкой —
+        -- ближайший paint идёт с полным обновом e-ink
+        Refresh.request_full()
         local top = UIM:top()
         if top and top.paint then top:paint() else draw_home() end
     elseif evtype == 29 then      -- EVT_POINTERUP (par1=x, par2=y). 29 одинаков

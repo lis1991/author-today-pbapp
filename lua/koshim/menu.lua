@@ -16,6 +16,7 @@ sub_item_table вызывается close_callback, и меню ОСТАЁТСЯ
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
+local refresh = require("koshim.refresh")
 
 local Menu = oop.extend(nil, {})
 local CLOSE_ZONE = 64 -- ширина зоны «×» в шапке, px
@@ -68,7 +69,7 @@ function Menu:paint()
         host.draw_text(2 * bw + ui.MARGIN, y0, w - 2 * bw - 2 * ui.MARGIN,
             ui.FOOTER_H, "вперёд", ui.ALIGN_RIGHT + ui.VALIGN_MIDDLE, ui.BLACK)
     end
-    host.update("full")
+    refresh.after_paint()
 end
 
 function Menu:handle_tap(x, y)

@@ -18,6 +18,7 @@ timeout (если задан) сработает на ближайшем соб�
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
+local refresh = require("koshim.refresh")
 
 local InfoMessage = oop.extend(nil, {})
 
@@ -107,7 +108,7 @@ function InfoMessage:paint()
         body_bottom - body_top, self._pages[self._page],
         ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
     ui.footer_bar(nil, hint)
-    host.update("full")
+    refresh.after_paint()
 end
 
 function InfoMessage:handle_tap(x, y)

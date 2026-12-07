@@ -6,6 +6,7 @@ ok_callback вызывается ДО закрытия — колбэки main.l
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
+local refresh = require("koshim.refresh")
 
 local ConfirmBox = oop.extend(nil, {})
 
@@ -31,7 +32,7 @@ function ConfirmBox:paint()
     host.draw_text(w - bw, y0 + 4, bw - ui.MARGIN, ui.FOOTER_H - 8,
         tostring(self.ok_text or "OK"),
         ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
-    host.update("full")
+    refresh.after_paint()
 end
 
 function ConfirmBox:handle_tap(x, y)

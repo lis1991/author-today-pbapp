@@ -14,6 +14,8 @@ host (C) + shim/preload.lua + модули плагина:
   8. app.lua грузится и отрабатывает EVT_INIT/EVT_SHOW на мок-хосте;
   9. pb_progress — мост прогресса к базе PocketBook (explorer-3.db):
      арбитраж «самый свежий», без эха, INSERT/UPDATE, cpage=0, выключатель.
+  10. koshim/refresh — полная перерисовка каждый 20-й экран,
+      после полного обнова счётчик с нуля, request_full при EVT_SHOW.
 
 Запуск: luajit tests/smoke_test.lua
 ]]
@@ -102,6 +104,7 @@ local mock_routes = {
 }
 
 local mock_state = { font = nil } -- изменяемое состояние мока (шрифт и т.п.)
+local update_log = {}             -- журнал host.update(mode): "full" | "partial"
 
 local mock_host = {
     -- сеть
@@ -125,7 +128,7 @@ local mock_host = {
     data_dir = function() return TMP end,
     exec_dir = function() return root end,
     log = function(...) print("  [host.log]", ...) end,
-    -- экран (в smoke-тесте только проверяем, что вызовы не падают)
+    -- экран: вызовы не падают; update(mode) пишет в журнал update_log
     screen_width = function() return 600 end,
     screen_height = function() return 800 end,
     clear_screen = function() end,
@@ -135,7 +138,7 @@ local mock_host = {
     font_height = function() return 24 end,
     draw_text = function() end,
     text_height = function() return 24 end,
-    update = function() end,
+    update = function(mode) update_log[#update_log + 1] = mode or "full" end,
     update_done = function() end,
     hourglass = function() end,
     -- файлы через shell (как в run_tests.lua плагина)
@@ -396,6 +399,7 @@ local ok_show, err_show = pcall(app.on_event, 23, 0, 0)   -- EVT_SHOW
 check("app.on_event(EVT_INIT/EVT_SHOW) без падений", ok_init and ok_show,
     tostring(err_init or err_show))
 check("ui: шрифт установлен на мок-хосте", mock_state.font and mock_state.font.size > 0)
+check("app: EVT_INIT/EVT_SHOW доводят отрисовку до host.update", #update_log > 0)
 
 -- тап по пункту «О приложении» не должен ломать экран
 local ok_tap = pcall(app.on_event, 30, 100, 100) -- EVT_POINTERDOWN
@@ -534,6 +538,46 @@ local rH = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapt
     path = book_path, lib_work = nil })
 check("pb H: настройка отключает мост", rH == nil)
 Storage:write("pb_sync_progress", nil) -- вернуть умолчание (включено)
+
+------------------------------------------------------------------------
+-- 10. koshim/refresh: полная перерисовка каждый 20-й экран
+------------------------------------------------------------------------
+
+print("-- refresh")
+
+local Refresh = require("koshim.refresh")
+
+-- детерминированный старт: форсированный полный обнов сбрасывает счётчик
+update_log = {}
+Refresh.request_full()
+Refresh.after_paint()
+check("refresh: request_full переключает ближайший экран на полный",
+    update_log[1] == "full" and #update_log == 1)
+
+update_log = {}
+for _ = 1, 19 do Refresh.after_paint() end
+local all_partial = true
+for i = 1, 19 do if update_log[i] ~= "partial" then all_partial = false end end
+check("refresh: 19 экранов подряд — частичные обновления",
+    all_partial and #update_log == 19)
+Refresh.after_paint()
+check("refresh: каждый 20-й экран — полный (FullUpdate)",
+    update_log[20] == "full" and #update_log == 20)
+
+-- после полного обнова счётчик обнулён: цикл начинается заново
+update_log = {}
+for _ = 1, 20 do Refresh.after_paint() end
+check("refresh: после полного цикл повторяется (partial…partial, full)",
+    update_log[1] == "partial" and update_log[19] == "partial"
+        and update_log[20] == "full" and #update_log == 20)
+
+-- request_full форсирует только БЛИЖАЙШУЮ отрисовку
+update_log = {}
+Refresh.request_full()
+for _ = 1, 3 do Refresh.after_paint() end
+check("refresh: request_full — только ближайший экран полный",
+    update_log[1] == "full" and update_log[2] == "partial"
+        and update_log[3] == "partial" and #update_log == 3)
 
 ------------------------------------------------------------------------
 

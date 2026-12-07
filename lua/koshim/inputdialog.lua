@@ -16,6 +16,7 @@ main.lua строит диалог полями title/description/input/input_hi
 local host = require("host")
 local ui = require("ui")
 local oop = require("koshim.oop")
+local refresh = require("koshim.refresh")
 
 local InputDialog = oop.extend(nil, {})
 
@@ -75,7 +76,7 @@ function InputDialog:paint()
             tostring(btn.text or "?"), ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
         self._btn_zones[i] = { x0 = x0, x1 = x1 }
     end
-    host.update("full")
+    refresh.after_paint()
 end
 
 function InputDialog:handle_tap(x, y)
