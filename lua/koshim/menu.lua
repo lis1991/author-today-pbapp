@@ -51,22 +51,44 @@ local function is_book(item)
     return #block_lines(item) > 0
 end
 
+-- Блок текста с переносом по словам (описание/сводка на экране-меню
+-- перед списком: пункты { text_block = … } из main.lua openListWithIntro).
+-- Пункта-книги не имеет, тапы глотаются (см. handle_tap: callback нет).
+local function is_block(item)
+    return type(item.text_block) == "string" and item.text_block ~= ""
+end
+
 --[[ Разметка страниц: возвращает blocks текущей страницы
 { { item=, idx=, y0=, y1=, lines={} } } и число страниц. Книга — блок
-высотой (1 + #lines) строк шрифта + отбивка; обычный пункт — ui.row_h.
+высотой (1 + #lines) строк шрифта + отбивка; текстовый блок — по метрике
+inkview (TextRectHeight); обычный пункт — ui.row_h.
 Нижняя граница body: блок, не влезающий целиком, уходит на следующую
 страницу (разрыв книги посередине выглядит как глюк). ]]
 function Menu:layout()
     local body_top, body_bottom = ui.HEADER_H + 8, ui.H() - ui.FOOTER_H
     local line_h = host.font_height()
+    local body_width = ui.W() - 2 * ui.MARGIN
     local n = self.item_table and #self.item_table or 0
     local blocks, page = {}, 1
     local y = body_top
     for idx, item in ipairs(self.item_table or {}) do
         local lines = block_lines(item)
-        local h = is_book(item)
-            and (#lines + 1) * line_h + 6 -- книга: строки + отбивка
-            or ui.row_h
+        local h
+        if is_block(item) then
+            -- высота переносимого текста — метрикой inkview; без биндинга
+            -- (мок хоста в тестах) — оценка по средней ширине символа
+            local ok, th = pcall(host.text_height, body_width,
+                item.text_block, ui.ALIGN_LEFT + ui.VALIGN_TOP)
+            if not ok or type(th) ~= "number" or th <= 0 then
+                local chars = math.max(1, math.floor(body_width / (line_h * 0.52)))
+                th = math.ceil(#item.text_block / chars) * line_h
+            end
+            h = th + 8 -- отбивка до следующего пункта
+        elseif is_book(item) then
+            h = (#lines + 1) * line_h + 6 -- книга: строки + отбивка
+        else
+            h = ui.row_h
+        end
         if y + h > body_bottom and y > body_top then
             page = page + 1
             y = body_top
@@ -104,12 +126,16 @@ function Menu:paint()
         end
     end
     self._blocks = shown
-    -- отрисовка блоков: книга — название/автор/объём на отдельных строках,
-    -- между книгами тонкая линия; обычный пункт — строка ui.row_h
+    -- отрисовка блоков: текстовый блок — абзац с переносом по словам;
+    -- книга — название/автор/объём на отдельных строках, между книгами
+    -- тонкая линия; обычный пункт — строка ui.row_h
     local line_h = host.font_height()
     for i, b in ipairs(shown) do
         local item = b.item
-        if is_book(item) then
+        if is_block(item) then
+            host.draw_text(ui.MARGIN, b.y0, w - 2 * ui.MARGIN, b.h - 8,
+                item.text_block, ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
+        elseif is_book(item) then
             host.fill_area(0, b.y0, w, b.h, ui.PAPER)
             local ly = b.y0
             host.draw_text(ui.MARGIN, ly, w - 2 * ui.MARGIN, line_h,

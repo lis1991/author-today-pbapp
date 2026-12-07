@@ -124,19 +124,61 @@ local function showTextInfo(text)
     showLongInfo(text)
 end
 
---[[ Окно-представление ПЕРЕД списком (по требованию пользователя: сначала
-информация — описание, сводка, — и кнопка «открыть список», и только потом
-сам список). Это InfoMessage с action_text: длинный текст листается
-боковыми кнопками футера, кнопка в центре закрывает окно и вызывает
-on_action (открытие списка). ]]
+--[[ Экран-меню ПЕРЕД списком (по требованию пользователя: меню и список —
+ДВА отдельных уровня стека; никаких модальных окон поверх списка). Экран
+содержит описание/сводку текстовыми блоками с переносом по словам
+(пункты { text_block = … }, рендерит koshim/menu.lua), опциональные
+пункты opts.items (фильтры, если у сущности они есть) и ПОСЛЕДНИМ пунктом
+«Открыть список» — он добавляет в стек чистый список
+(opts.list_title, opts.list_build). ]]
 
-local function showListIntro(opts)
-    UIManager:show(InfoMessage:new{
-        text = opts.text,
-        title = opts.title,
-        action_text = _("открыть список"),
-        on_action = opts.on_action,
-    })
+local INTRO_PARAGRAPH_MAX = 600 -- длиннее — абзац рвётся по предложениям
+
+local function splitIntroParagraphs(text)
+    local paragraphs = {}
+    -- абзацы: по пустой строке; одиночные \n внутри сохраняются
+    -- (DrawTextRect переносит и по ним, и по ширине экрана)
+    for raw in ((text or "") .. "\n\n"):gmatch("(.-)\n\n") do
+        local para = ATUtils.trim(raw)
+        if para ~= "" then
+            if #para <= INTRO_PARAGRAPH_MAX then
+                paragraphs[#paragraphs + 1] = para
+            else
+                -- редкая «простыня» без пустых строк: рвём по предложениям
+                local buf = ""
+                for sentence in para:gmatch("[^.]+%.?%s*") do
+                    buf = buf .. sentence
+                    if #buf >= INTRO_PARAGRAPH_MAX then
+                        buf = ATUtils.trim(buf)
+                        if buf ~= "" then paragraphs[#paragraphs + 1] = buf end
+                        buf = ""
+                    end
+                end
+                buf = ATUtils.trim(buf)
+                if buf ~= "" then paragraphs[#paragraphs + 1] = buf end
+            end
+        end
+    end
+    return paragraphs
+end
+
+function AuthorToday:openListWithIntro(opts)
+    self:openSubmenu(opts.title, function()
+        local items = {}
+        for _, para in ipairs(splitIntroParagraphs(opts.text)) do
+            items[#items + 1] = { text_block = para }
+        end
+        for _, item in ipairs(opts.items or {}) do
+            items[#items + 1] = item
+        end
+        items[#items + 1] = {
+            text = _("Открыть список"),
+            callback = function()
+                self:openSubmenu(opts.list_title, opts.list_build)
+            end,
+        }
+        return items
+    end)
 end
 
 -- Распознаёт id книги из произвольной вставки: адрес страницы
@@ -946,18 +988,10 @@ function AuthorToday:saveLibraryView()
 end
 
 function AuthorToday:openLibraryBrowser()
-    local lib = self:ensureLibraryState()
-    -- Окно-представление перед меню библиотеки (по требованию пользователя):
-    -- состояние и вид, кнопка «открыть список».
-    local info = T(_("Книг: %1 • отмечено: %2"), #lib.works, self:countSelectedWorks())
-    showListIntro{
-        title = _("Моя библиотека"),
-        text = info .. "\n\n" .. self:libraryViewLabel()
-            .. "\n\n" .. _("Вид (полка, сортировка, фильтры, поиск) сохраняется между запусками."),
-        on_action = function()
-            self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
-        end,
-    }
+    -- Меню библиотеки — сразу ОБЫЧНЫЙ уровень стека: описание/сводка сверху,
+    -- фильтры, внизу «Открыть список» (buildLibraryItems). Отдельного окна
+    -- перед ним больше нет: меню и список — два разных экрана.
+    self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
 end
 
 -- Пункты-«радиокнопки»: маркер «●» у выбранного значения. Выбор устанавливает
@@ -1335,21 +1369,11 @@ function AuthorToday:libraryViewLabel()
         dir == "desc" and _("по убыванию") or _("по возрастанию"))
 end
 
--- Открыть чистый список книг (из меню библиотеки).
+-- Открыть чистый список книг (из меню библиотеки): сразу уровень списка,
+-- без промежуточных окон; сводка вида — в заголовке.
 function AuthorToday:openLibraryList()
-    -- Окно-представление перед чистым списком книг (по требованию
-    -- пользователя): сколько показано и каким видом, кнопка «открыть список».
-    local lib = self:ensureLibraryState()
     local shown = self:filteredLibraryWorks()
-    showListIntro{
-        title = _("Список книг"),
-        text = T(_("Показано: %1"), #shown) .. "\n\n"
-            .. self:libraryViewLabel()
-            .. (lib.query and ("\n\n" .. T(_("Поиск: «%1»"), lib.query)) or ""),
-        on_action = function()
-            self:openSubmenu(_("Список книг"), self.buildLibraryListItems)
-        end,
-    }
+    self:openSubmenu(T(_("Список книг (%1)"), #shown), self.buildLibraryListItems)
 end
 
 -- Строка одной книги в списке библиотеки: отметка, «скачана», полка,
@@ -1392,8 +1416,8 @@ function AuthorToday:buildLibraryListItems()
     local lib = self:ensureLibraryState()
     local shown = self:filteredLibraryWorks()
     local selected = selectedWorks()
-    -- сводка «Показано: N • вид» переехала в окно-представление
-    -- (openLibraryList) — здесь только книги и «ничего не найдено»
+    -- здесь только книги и «ничего не найдено»; сводка вида — в заголовке
+    -- списка (openLibraryList), фильтры — в меню библиотеки уровнем выше
     local items = {}
     if #shown == 0 then
         items[#items + 1] = infoItem(lib.works and #lib.works > 0
@@ -2237,9 +2261,9 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
             next_page = nil,       -- страница цикла отдаёт список целиком
         }
         local title = series.title or series_title or T(_("Цикл №%1"), series_id)
-        -- Окно-представление ПЕРЕД списком (по требованию пользователя):
-        -- сводка и описание цикла, кнопка «открыть список»; в самом списке
-        -- остаются только навигация, книги и кнопки.
+        -- Экран-меню ПЕРЕД списком (по требованию пользователя):
+        -- сводка и описание цикла, внизу «Открыть список»; в самом списке
+        -- остаются только навигация и книги.
         local info_lines = {}
         if series.status and series.status ~= "" then
             info_lines[#info_lines + 1] = T(_("Статус: %1"), series.status)
@@ -2258,25 +2282,24 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
             intro_text = intro_text .. "\n\n" .. series.description
         end
         local list_title = T(_("Цикл — %1"), title)
-        showListIntro{
+        self:openListWithIntro{
             title = list_title,
             text = intro_text,
-            on_action = function()
-                self:openSubmenu(list_title, function()
-                    local items = {}
-                    if series.author_login then
-                        items[#items + 1] = {
-                            text = _("Страница автора цикла"),
-                            callback = function()
-                                self:openAuthorWindow(series.author_login)
-                            end,
-                        }
-                    end
-                    for _, item in ipairs(buildRowListItems(state.rows, state, self)) do
-                        items[#items + 1] = item
-                    end
-                    return items
-                end)
+            list_title = list_title,
+            list_build = function()
+                local items = {}
+                if series.author_login then
+                    items[#items + 1] = {
+                        text = _("Страница автора цикла"),
+                        callback = function()
+                            self:openAuthorWindow(series.author_login)
+                        end,
+                    }
+                end
+                for _, item in ipairs(buildRowListItems(state.rows, state, self)) do
+                    items[#items + 1] = item
+                end
+                return items
             end,
         }
     end)
@@ -2403,8 +2426,9 @@ function AuthorToday:openCollectionWindow(collection_id)
                 self:refreshMenu()
             end)
         end
-        -- Окно-представление ПЕРЕД списком (по требованию пользователя):
-        -- описание, теги и сводка — тут; список открывается кнопкой.
+        -- Экран-меню ПЕРЕД списком (по требованию пользователя):
+        -- описание, теги и сводка — тут; список открывается последним
+        -- пунктом «Открыть список».
         local info_lines = {
             T(_("Книг загружено: %1"), #state.rows),
         }
@@ -2422,13 +2446,12 @@ function AuthorToday:openCollectionWindow(collection_id)
             intro_text = intro_text .. "\n\n" .. state.description
         end
         local list_title = T(_("Подборка — %1"), state.title or tostring(collection_id))
-        showListIntro{
+        self:openListWithIntro{
             title = list_title,
             text = intro_text,
-            on_action = function()
-                self:openSubmenu(list_title, function()
-                    return self:buildCollectionItems(state)
-                end)
+            list_title = list_title,
+            list_build = function()
+                return self:buildCollectionItems(state)
             end,
         }
     end)
@@ -2436,8 +2459,8 @@ end
 
 function AuthorToday:buildCollectionItems(state)
     local items = {}
-    -- сводка, описание и теги переехали в окно-представление
-    -- (openCollectionWindow); здесь — автор, сортировка и книги
+    -- сводка, описание и теги — на экране-меню выше (openListWithIntro);
+    -- здесь — автор, сортировка и книги
     if state.author_login and state.author_login ~= "" then
         items[#items + 1] = {
             text = state.author_name and state.author_name ~= ""
