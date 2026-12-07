@@ -23,6 +23,44 @@ local ui = {
 
 local font_name = "Liberation"
 local font_size = nil
+
+-- Шрифты, поставляемые в пакете приложения (lua/ рядом с бинарем):
+-- 1) FreeSans.ttf — основной UI-шрифт (латиница + кириллица);
+-- 2) UnifontExMono.ttf — запасной с почти полным покрытием Unicode.
+-- По короткому имени прошивочный OpenFont ищет ТОЛЬКО в своих каталогах
+-- (/ebrmain/fonts, /usr/share/fonts), поэтому пакетный файл пробуем полным
+-- путём (exec_dir()/lua/<имя>); короткое имя — на случай, если менеджер
+-- шрифтов прошивки сканирует каталог приложения или пользователь скопировал
+-- шрифты в /ebrmain/fonts. Итог каждого шага — в atsync.log (FONT FILE:).
+-- ОГОВОРКА: это один шрифт на всё рисование — глифы, которых в FreeSans нет
+-- (а UnifontExMono выбирается только если FreeSans вообще не открылся),
+-- прошивка подставлять не умеет; рисуются как пустые квадраты.
+local FONT_FILES = { "FreeSans.ttf", "UnifontExMono.ttf" }
+
+-- Выбор шрифта по приоритету (см. FONT_FILES выше). true — шрифт открыт.
+-- explicit_name — шрифт, явно заданный пользователем в настройках (может
+-- быть nil — тогда пакетные шрифты идут первыми, без «победы» дефолта).
+local function open_font(size, explicit_name)
+    local try_file = host.set_font_file
+    -- Явная настройка font_name в <data_dir>/settings/author_today.lua —
+    -- приоритет пользователя над пакетными шрифтами.
+    if explicit_name and explicit_name ~= "" then
+        if try_file and try_file(explicit_name, size) then return true end
+        -- в настройке может быть и короткое имя прошивочного шрифта
+        if pcall(host.set_font, explicit_name, size) then return true end
+    end
+    if try_file then
+        local base = ""
+        if host.exec_dir then base = tostring(host.exec_dir() or "") end
+        for _, fname in ipairs(FONT_FILES) do
+            if try_file(base .. "/lua/" .. fname, size) then return true end
+            if try_file(fname, size) then return true end
+        end
+    end
+    -- Прежнее поведение: имя по умолчанию + прошивочные запасные (main.c).
+    return pcall(host.set_font, font_name, size)
+end
+
 -- Базовый размер шрифта — от высоты экрана: PB Era (~300 dpi) получает
 -- 45-52 px, меньшие экраны — пропорционально. Фиксируется настройкой
 -- font_size в <data_dir>/settings/author_today.lua.
@@ -34,7 +72,13 @@ function ui.init(opts)
     opts = opts or {}
     font_name = opts.font_name or font_name
     font_size = tonumber(opts.font_size) or default_font_size()
-    host.set_font(font_name, font_size)
+    -- opts.font_name == nil — настройка не задана: пакетные шрифты имеют
+    -- приоритет над внутренним дефолтом "Liberation"
+    if not open_font(font_size, opts.font_name) then
+        -- раньше ошибку кидал сам host.set_font — сообщение так же дойдёт
+        -- до crash.log/экрана через штатный путь ошибок Lua
+        error("ui.init: ни один шрифт не открылся (FONT:/FONT FILE: в atsync.log)")
+    end
     -- Строка списка = хитзона: высота 2 шрифта (~9-11 мм на e-ink 300 dpi),
     -- чтобы в неё попадал палец; рамки экрана масштабируются от шрифта.
     ui.row_h = host.font_height() * 2

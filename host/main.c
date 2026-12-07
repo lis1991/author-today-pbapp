@@ -256,6 +256,30 @@ static int l_set_font(lua_State *L)
     }
     return 0;
 }
+/* host.set_font_file(name, size) -> bool — открывает шрифт РОВНО по переданной
+ * строке: полный путь к .ttf из пакета приложения (exec_dir()/lua/FreeSans.ttf)
+ * или имя для прошивочного менеджера шрифтов. В ОТЛИЧИЕ от set_font — никаких
+ * запасных имён и никаких ошибок: Lua сам перебирает приоритет (FreeSans.ttf ->
+ * UnifontExMono.ttf -> прошивочные имена), а каждый результат пишется в журнал,
+ * чтобы по atsync.log на устройстве было видно, какой механизм сработал.
+ * При неудаче текущий шрифт не трогается (ifont остаётся активным). */
+static int l_set_font_file(lua_State *L)
+{
+    const char *name = luaL_checkstring(L, 1);
+    int size = (int)luaL_checkinteger(L, 2);
+    ifont *f = OpenFont((char *)name, size, 1);
+
+    if (!f) {
+        logmarkf("FONT FILE: '%s' %d -> FAILED", name, size);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    if (G_font) CloseFont(G_font);
+    G_font = f;
+    logmarkf("FONT FILE: '%s' %d -> ok", name, size);
+    lua_pushboolean(L, 1);
+    return 1;
+}
 /* host.font_height() -> int (поле ifont.height) */
 static int l_font_height(lua_State *L)
 {
@@ -710,7 +734,19 @@ static ibitmap *embedded_icon(void)
  * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
 static void draw_bootstrap_error(const char *err)
 {
-    ifont *f = OpenFont((char *)"Liberation", 24, 1);
+    /* Тот же приоритет, что и в Lua-UI (ui.lua): пакетные TTF из каталога
+     * приложения, затем прошивочный Liberation (на U632 его может не быть). */
+    static const char *const boot_fonts[] = {
+        AT_APP_DIR "/lua/FreeSans.ttf",
+        AT_APP_DIR "/lua/UnifontExMono.ttf",
+        "Liberation",
+    };
+    ifont *f = NULL;
+    int i;
+
+    for (i = 0; !f && i < (int)(sizeof(boot_fonts) / sizeof(boot_fonts[0])); i++)
+        f = OpenFont((char *)boot_fonts[i], 24, 1);
+    logmarkf("FONT BOOT: %s", f ? "ok" : "FAILED");
 
     ClearScreen();
     if (f) {
@@ -818,6 +854,7 @@ static int handler(int type, int par1, int par2)
                     { "fill_area",     l_fill_area },
                     { "invert_area",   l_invert_area },
                     { "set_font",      l_set_font },
+                    { "set_font_file", l_set_font_file },
                     { "font_height",   l_font_height },
                     { "draw_text",     l_draw_text },
                     { "text_height",   l_text_height },

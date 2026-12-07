@@ -83,8 +83,10 @@ package: $(APP_NAME)
 	@rm -rf stage
 	@mkdir -p stage/$(APP_DIR)/lua stage/system/bin
 	cp $(APP_NAME) stage/$(APP_DIR)/
-	cp lua/*.lua stage/$(APP_DIR)/lua/
-	cp -r lua/shim stage/$(APP_DIR)/lua/
+	# Весь каталог lua/ целиком — как в CI (cp -a lua/.): не только *.lua
+	# и shim/, но и поставляемые шрифты FreeSans.ttf / UnifontExMono.ttf
+	# (ui.lua открывает их полным путём <exec_dir>/lua/...).
+	cp -a lua/. stage/$(APP_DIR)/lua/
 	@if [ -f ca-cert.pem ]; then cp ca-cert.pem stage/$(APP_DIR)/; \
 	else echo "ВНИМАНИЕ: нет ca-cert.pem — HTTPS будет работать без проверки цепочки (см. README)"; fi
 	printf '#!/bin/sh\ncd /mnt/ext1/%s\n./%s\n' "$(APP_DIR)" "$(APP_NAME)" \

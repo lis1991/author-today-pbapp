@@ -106,7 +106,10 @@ local mock_routes = {
 local mock_state = { font = nil } -- изменяемое состояние мока (шрифт и т.п.)
 local update_log = {}             -- журнал host.update(mode): "full" | "partial"
 
-local mock_host = {
+-- объявлен ЗАРАНЕЕ: set_font_file ниже ссылается на mock_host.fs_mode из
+-- замыкания, а внутри собственного конструктора таблицы local ещё не в scope
+local mock_host
+mock_host = {
     -- сеть
     http_request = function(url, method, headers, body, timeout)
         requests_seen[#requests_seen + 1] = { url = url, method = method, headers = headers, body = body }
@@ -135,6 +138,16 @@ local mock_host = {
     fill_area = function() end,
     invert_area = function() end,
     set_font = function(name, size) mock_state.font = { name = name, size = size } end,
+    -- эмуляция host.set_font_file (main.c): шрифт «открывается», только если
+    -- файл существует — exec_dir в тесте указывает на корень репо, где в lua/
+    -- лежат настоящие FreeSans.ttf и UnifontExMono.ttf
+    set_font_file = function(name, size)
+        if mock_host.fs_mode(name) == "file" then
+            mock_state.font = { name = name, size = size }
+            return true
+        end
+        return false
+    end,
     font_height = function() return 24 end,
     draw_text = function() end,
     text_height = function() return 24 end,
@@ -399,6 +412,9 @@ local ok_show, err_show = pcall(app.on_event, 23, 0, 0)   -- EVT_SHOW
 check("app.on_event(EVT_INIT/EVT_SHOW) без падений", ok_init and ok_show,
     tostring(err_init or err_show))
 check("ui: шрифт установлен на мок-хосте", mock_state.font and mock_state.font.size > 0)
+check("ui: пакетный шрифт выбран по приоритету — FreeSans.ttf",
+      mock_state.font and tostring(mock_state.font.name):match("FreeSans%.ttf$") ~= nil,
+      mock_state.font and mock_state.font.name)
 check("app: EVT_INIT/EVT_SHOW доводят отрисовку до host.update", #update_log > 0)
 
 -- тап по пункту «О приложении» не должен ломать экран
