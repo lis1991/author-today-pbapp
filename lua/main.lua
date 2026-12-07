@@ -2756,12 +2756,36 @@ function AuthorToday:buildDownloadedItems()
         items[#items + 1] = infoItem(_("Скачанных книг пока нет — используйте «Моя библиотека» или «Скачать книгу по URL/ID»"))
         return items
     end
-    for _, work in ipairs(works) do
-        local label = authorTitleLabel(work.author, work.title, work.id)
+    -- Тот же вид, что в списках циклов/подборок/библиотеки (по требованию
+    -- пользователя): книга = 3 строки — название, автор, состояния; между
+    -- книгами тонкая линия (рисует koshim/menu.lua по полям subtitle/info).
+    -- Объёма в знаках в манифесте нет (API его при скачивании не отдаёт),
+    -- третья строка — то, что реально хранится: полка, главы, серверный
+    -- прогресс, дата синхронизации.
+    -- имя `_` занято gettext: переменная цикла не должна её затенять
+    -- (внутри цикла вызываются `_(...)` — см. infoItem в начале файла)
+    for work_index, work in ipairs(works) do
+        local title = tostring(work.title or work.id)
+        local parts = {}
+        local shelf = shelfShortLabel(work.in_library_state)
+        if shelf then parts[#parts + 1] = shelf end
+        if work.chapters and #work.chapters > 0 then
+            parts[#parts + 1] = T(_("глав: %1"), #work.chapters)
+        end
+        if work.pushed_percent and work.pushed_percent > 0 then
+            parts[#parts + 1] = T(_("сервер: %1%"), math.floor(work.pushed_percent))
+        end
+        if work.size then
+            parts[#parts + 1] = sizeLabel(work.size, work.sheets) or tostring(work.size)
+        end
+        local synced = formatIsoDate(work.last_sync)
+        if synced then parts[#parts + 1] = T(_("синх. %1"), synced) end
         items[#items + 1] = {
-            text = label,
+            text = title,
+            subtitle = (work.author and work.author ~= "") and work.author or nil,
+            info = #parts > 0 and table.concat(parts, " • ") or nil,
             callback = function()
-                self:openSubmenu(label, function()
+                self:openSubmenu(title, function()
                     return self:buildDownloadedWorkItems(work)
                 end)
             end,

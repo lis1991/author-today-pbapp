@@ -759,6 +759,22 @@ local lib2_25 = AuthorToday25:new():ensureLibraryState()
 check("main: вид библиотеки восстановлен в новом экземпляре",
     lib2_25.filter_status == "ongoing" and lib2_25.sort == "title")
 
+-- g) скачанные книги — тот же вид в 3 строки
+Storage:saveWork({ id = 777, title = "Скачанная", author = "Писатель",
+    path = "/tmp/x.fb2", in_library_state = "Reading",
+    chapters = { { id = 1 }, { id = 2 }, { id = 3 } },
+    pushed_percent = 42.4, last_sync = 1764000000 })
+local dl25 = plugin25:buildDownloadedItems()
+local dl_row = dl25[#dl25]
+check("main: скачанная книга — название/автор/состояния отдельными полями",
+    dl_row.text == "Скачанная" and dl_row.subtitle == "Писатель"
+        and type(dl_row.info) == "string"
+        and dl_row.info:find("глав: 3", 1, true) ~= nil
+        and dl_row.info:find("сервер: 42%", 1, true) ~= nil
+        and type(dl_row.callback) == "function",
+    tostring(dl_row.info))
+Storage:removeWork(777)
+
 ------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
