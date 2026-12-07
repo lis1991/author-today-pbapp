@@ -124,12 +124,14 @@ end
 local function handle_tap(x, y)
     if not UIM:empty() then
         UIM:on_tap(x, y)
+        UIM:flush() -- отложенный кадр close(): один в конце события
         return
     end
     local index = ui.hit_row(home_rows or {}, y)
     if not index then return end
     if index == 1 then
         if plugin then plugin:onOpenAuthorTodayMenu() end
+        UIM:flush()
     elseif index == 2 then
         host.quit()
     end
@@ -142,6 +144,7 @@ local function handle_key(code)
         else
             UIM:on_key(code)
         end
+        UIM:flush()
         return
     end
     if code == KEY_BACK or code == KEY_HOME then host.quit() end

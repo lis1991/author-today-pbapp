@@ -45,4 +45,11 @@ function refresh.request_full()
     pending_full = true
 end
 
+-- Счётчик реальных отрисовок экрана (меняется только в after_paint).
+-- uimanager по нему отличает «после close() кадр уже заменила другая
+-- отрисовка» от «кадра не было» — см. UIM:flush().
+function refresh.serial()
+    return count
+end
+
 return refresh

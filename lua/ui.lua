@@ -37,10 +37,15 @@ local font_size = nil
 -- 3) UnifontExMono.ttf — последний запасной с почти полным покрытием
 --    Unicode; в пакете остаётся и как источник для пересборки слитного.
 -- По короткому имени прошивочный OpenFont ищет ТОЛЬКО в своих каталогах
--- (/ebrmain/fonts, /usr/share/fonts), поэтому пакетный файл пробуем полным
--- путём (exec_dir()/lua/<имя>); короткое имя — на случай, если менеджер
--- шрифтов прошивки сканирует каталог приложения или пользователь скопировал
--- шрифты в /ebrmain/fonts. Итог каждого шага — в atsync.log (FONT FILE:).
+-- (/ebrmain/fonts, /usr/share/fonts) — и на НЕЗНАКОМОЕ имя не возвращает
+-- ошибку, а МОЛЧА подставляет дефолтный шрифт прошивки: «ok» в журнале
+-- ложно, а на экране старые квадраты (так произошло с первым пакетом
+-- со слитным шрифтом: CI пакует шрифты в КОРЕНЬ каталога приложения,
+-- а цепочка искала только в lua/). Поэтому полный путь — всегда первым,
+-- причём в двух макетах: <exec_dir>/<имя> (макет CI) и
+-- <exec_dir>/lua/<имя> (макет локальной сборки make). Короткое имя —
+-- в самом конце и только как последний шанс (если пользователь сам
+-- скопировал шрифты в /ebrmain/fonts). Итог каждого шага — atsync.log.
 local FONT_FILES = { "FreeSansFull.ttf", "FreeSans.ttf", "UnifontExMono.ttf" }
 
 -- Выбор шрифта по приоритету (см. FONT_FILES выше). true — шрифт открыт.
@@ -58,8 +63,22 @@ local function open_font(size, explicit_name)
     if try_file then
         local base = ""
         if host.exec_dir then base = tostring(host.exec_dir() or "") end
+        -- 1) полный путь, оба макета пакета: корень каталога приложения
+        --    (CI: cp -a lua/. stage/applications/<APP>/) и подкаталог lua/
+        --    (локальная сборка make package)
         for _, fname in ipairs(FONT_FILES) do
-            if try_file(base .. "/lua/" .. fname, size) then return true end
+            for _, dir in ipairs({ base, base .. "/lua" }) do
+                if try_file(dir .. "/" .. fname, size) then return true end
+            end
+        end
+        -- 2) короткое имя — только последним шансом: у прошивки его может
+        --    «не быть», и тогда OpenFont отдаст дефолт (см. блок-комментарий
+        --    выше); в журнале это видно по пометке «нет файла» в FONT FILE:
+        if host.log then
+            host.log("ui: пакетные шрифты не найдены полными путями — " ..
+                "короткие имена могут дать дефолт прошивки")
+        end
+        for _, fname in ipairs(FONT_FILES) do
             if try_file(fname, size) then return true end
         end
     end
@@ -89,7 +108,9 @@ function ui.init(opts)
     -- чтобы в неё попадал палец; рамки экрана масштабируются от шрифта.
     ui.row_h = host.font_height() * 2
     ui.HEADER_H = host.font_height() + 24
-    ui.FOOTER_H = host.font_height() + 16
+    -- Нижняя полоса (пагинация меню, футер, кнопки диалогов) — в ДВА раза
+    -- толще исходной (пожелание с устройства: узко, в неё трудно попасть).
+    ui.FOOTER_H = (host.font_height() + 16) * 2
     ui.MARGIN = 16
 end
 

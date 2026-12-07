@@ -3,7 +3,11 @@ UIManager:show(widget), UIManager:close(widget), UIManager:scheduleIn.
 
 Отличия от KOReader (сознательные, e-ink-хост без композитора):
   - show рисует виджет СРАЗУ (нет цикла перерисовки);
-  - close перерисовывает верхний оставшийся виджет (или домашний экран);
+  - close НЕ перерисовывает сразу, а помечает экран «грязным» — кадр
+    уходит один раз в конце события ввода (UIM:flush() из app.lua).
+    Иначе плагиновая связка «close(меню) → show(новое меню)» давала
+    два e-ink-обновления подряд, и между ними на секунду мелькал
+    промежуточный экран (домашний или предыдущее меню);
   - «транзитные» виджеты (InfoMessage) не копятся в стеке: новое сообщение
     заменяет предыдущее, пока не встретится несменяемый (меню, диалог) —
     иначе синхронизация с 30+ Trapper:info раздула бы стек;
@@ -11,11 +15,14 @@ UIManager:show(widget), UIManager:close(widget), UIManager:scheduleIn.
     таймеров у хоста нет; для autosync-заглушки main.lua этого достаточно).
 Экран рисуют сами виджеты через ui.lua/host.* — см. koshim/menu.lua и др. ]]
 local host = require("host")
+local refresh = require("koshim.refresh")
 
 local UIM = {
     _stack = {},   -- виджеты; последний — верхний и активный
     _timers = {},  -- { { at = time, fn } }
     paint_home = nil, -- колбэк из app.lua: перерисовать домашний экран
+    _dirty = false,   -- close() без последовавшей отрисовки: кадр нужен
+    _dirty_serial = 0, -- refresh.serial() на момент close()
 }
 
 local function repaint()
@@ -33,6 +40,7 @@ function UIM:show(widget)
     for _, w in ipairs(self._stack) do
         if w == widget then
             if widget.paint then widget:paint() end
+            self._dirty = false
             return
         end
     end
@@ -43,6 +51,7 @@ function UIM:show(widget)
     end
     self._stack[#self._stack + 1] = widget
     if widget.paint then widget:paint() end
+    self._dirty = false -- экран уже показывает новый виджет, кадр не нужен
     if widget.timeout then
         self:scheduleIn(widget.timeout, function() self:close(widget) end)
     end
@@ -55,12 +64,26 @@ function UIM:close(widget)
             break
         end
     end
-    repaint()
+    -- перерисовка откладывается до конца события (UIM:flush): если close
+    -- был частью связки close->show, кадр рисует show, а не подложка
+    self._dirty_serial = refresh.serial()
+    self._dirty = true
 end
 
 function UIM:close_all()
     self._stack = {}
     self._timers = {}
+    self._dirty_serial = refresh.serial()
+    self._dirty = true
+end
+
+-- Один кадр на событие ввода: вызывается app.lua в конце handle_tap/
+-- handle_key. Рисуем подложку, только если после close() ничего нового
+-- на экран не ушло (иначе кадр уже есть и повтор лишь мигнёт).
+function UIM:flush()
+    if not self._dirty then return end
+    self._dirty = false
+    if refresh.serial() ~= self._dirty_serial then return end
     repaint()
 end
 

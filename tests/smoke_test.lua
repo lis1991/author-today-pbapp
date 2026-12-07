@@ -602,6 +602,56 @@ check("refresh: request_full — только ближайший экран по
         and update_log[3] == "partial" and #update_log == 3)
 
 ------------------------------------------------------------------------
+-- 11. koshim/uimanager: отложенный кадр close() — один на событие
+-- (лечит «мелькает главное меню» при связке close(меню)->show(новое))
+------------------------------------------------------------------------
+
+print("-- uimanager flush")
+
+local UIM = require("koshim.uimanager")
+local paint_log_widget = function() Refresh.after_paint() end
+local wA = { paint = paint_log_widget }
+local wB = { paint = paint_log_widget }
+UIM.paint_home = paint_log_widget
+
+-- чистый старт: любое «грязное» состояние от закрытия гасим кадром подложки
+UIM:flush()
+
+-- связка close(A) -> show(B) внутри одного события: show рисует B сразу,
+-- flush() в конце события кадр НЕ дублирует (раньше между двумя кадрами
+-- на секунду мелькала подложка — домашний экран)
+UIM:show(wA)
+update_log = {}
+UIM:close(wA)
+UIM:show(wB)
+UIM:flush()
+check("uim: close->show даёт один кадр, и это новое меню",
+    #update_log == 1 and update_log[1] == "partial" and UIM:top() == wB,
+    "кадров: " .. tostring(#update_log))
+
+-- close() без последующего show: ровно один кадр подложки в конце события
+update_log = {}
+UIM:close(wB)
+UIM:flush()
+check("uim: close без show — один кадр подложки",
+    #update_log == 1 and UIM:empty(), "кадров: " .. tostring(#update_log))
+
+-- flush без предшествующего close — ничего не рисует
+update_log = {}
+UIM:flush()
+check("uim: flush без close не рисует", #update_log == 0)
+
+-- refreshMenu-паттерн: колбэк сам перерисовал экран после close() —
+-- flush не добавляет второй кадр (serial изменился реальной отрисовкой)
+UIM:show(wA)
+update_log = {}
+UIM:close(wA)
+wA.paint()
+UIM:flush()
+check("uim: ручная перерисовка после close не дублируется",
+    #update_log == 1 and UIM:empty(), "кадров: " .. tostring(#update_log))
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —

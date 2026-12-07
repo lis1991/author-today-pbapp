@@ -257,26 +257,34 @@ static int l_set_font(lua_State *L)
     return 0;
 }
 /* host.set_font_file(name, size) -> bool — открывает шрифт РОВНО по переданной
- * строке: полный путь к .ttf из пакета приложения (exec_dir()/lua/FreeSans.ttf)
- * или имя для прошивочного менеджера шрифтов. В ОТЛИЧИЕ от set_font — никаких
- * запасных имён и никаких ошибок: Lua сам перебирает приоритет (FreeSans.ttf ->
- * UnifontExMono.ttf -> прошивочные имена), а каждый результат пишется в журнал,
- * чтобы по atsync.log на устройстве было видно, какой механизм сработал.
+ * строке: полный путь к .ttf из пакета приложения или имя для прошивочного
+ * менеджера шрифтов. В ОТЛИЧИЕ от set_font — никаких запасных имён и никаких
+ * ошибок: Lua сам перебирает приоритет (оба макета пакета: <exec_dir>/<имя>
+ * для CI и <exec_dir>/lua/<имя> для make; затем короткие имена), а каждый
+ * результат пишется в журнал. ВАЖНО: незнакомое короткое имя прошивка МОЛЧА
+ * заменяет дефолтным шрифтом (OpenFont не возвращает NULL), и «ok» становится
+ * ложным — поэтому рядом пишется ещё и факт наличия файла по stat():
+ * «НЕТ файла … -> ok» означает, что на экране дефолт прошивки.
  * При неудаче текущий шрифт не трогается (ifont остаётся активным). */
 static int l_set_font_file(lua_State *L)
 {
     const char *name = luaL_checkstring(L, 1);
     int size = (int)luaL_checkinteger(L, 2);
+    struct stat st;
+    int have_file = stat(name, &st) == 0;
     ifont *f = OpenFont((char *)name, size, 1);
 
     if (!f) {
-        logmarkf("FONT FILE: '%s' %d -> FAILED", name, size);
+        logmarkf("FONT FILE: '%s' %d [файл: %s] -> FAILED", name, size,
+                 have_file ? "есть" : "НЕТ");
         lua_pushboolean(L, 0);
         return 1;
     }
     if (G_font) CloseFont(G_font);
     G_font = f;
-    logmarkf("FONT FILE: '%s' %d -> ok", name, size);
+    logmarkf("FONT FILE: '%s' %d [%s%lld байт] -> ok", name, size,
+             have_file ? "файл есть, " : "НЕТ файла — дефолт прошивки? ",
+             have_file ? (long long)st.st_size : 0LL);
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -744,18 +752,27 @@ static void draw_bootstrap_error(const char *err)
 {
     /* Тот же приоритет, что и в Lua-UI (ui.lua): слитный FreeSansFull
      * (пер-глифовый фолбэк из Unifont), затем пакетные TTF по одному,
-     * затем прошивочный Liberation (на U632 его может не быть). */
+     * затем прошивочный Liberation (на U632 его может не быть). Пакет
+     * бывает в двух макетах — CI пакует lua/. в КОРЕНЬ каталога
+     * приложения, локальный make — в подкаталог lua/: пробуем оба. */
     static const char *const boot_fonts[] = {
-        AT_APP_DIR "/lua/FreeSansFull.ttf",
-        AT_APP_DIR "/lua/FreeSans.ttf",
-        AT_APP_DIR "/lua/UnifontExMono.ttf",
-        "Liberation",
+        "FreeSansFull.ttf", "FreeSans.ttf", "UnifontExMono.ttf",
+    };
+    static const char *const boot_dirs[] = {
+        AT_APP_DIR,
+        AT_APP_DIR "/lua",
     };
     ifont *f = NULL;
-    int i;
+    int i, d;
+    char path[1024];
 
     for (i = 0; !f && i < (int)(sizeof(boot_fonts) / sizeof(boot_fonts[0])); i++)
-        f = OpenFont((char *)boot_fonts[i], 24, 1);
+        for (d = 0; !f && d < (int)(sizeof(boot_dirs) / sizeof(boot_dirs[0])); d++) {
+            snprintf(path, sizeof(path), "%s/%s", boot_dirs[d], boot_fonts[i]);
+            f = OpenFont(path, 24, 1);
+        }
+    if (!f)
+        f = OpenFont((char *)"Liberation", 24, 1);
     logmarkf("FONT BOOT: %s", f ? "ok" : "FAILED");
 
     ClearScreen();
