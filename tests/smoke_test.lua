@@ -652,6 +652,114 @@ check("uim: ручная перерисовка после close не дубли
     #update_log == 1 and UIM:empty(), "кадров: " .. tostring(#update_log))
 
 ------------------------------------------------------------------------
+-- 12. UI 0025: футер-кнопки, UTF-8 вёрстка страниц, книга в 3 строки,
+-- окна-представления с кнопкой, запоминание вида библиотеки
+------------------------------------------------------------------------
+
+print("-- ui 0025")
+
+local ui25 = require("ui")
+local InfoMessage25 = require("koshim.infomessage")
+local Menu25 = require("koshim.menu")
+
+-- a) ui.footer_buttons: три хит-зоны (край/край/центр)
+local zones25 = ui25.footer_buttons("назад", "вперёд", "открыть список")
+check("ui: footer_buttons даёт 3 хит-зоны",
+    #zones25 == 3 and zones25[1].id == 1 and zones25[3].id == 3)
+check("ui: hit_footer бьёт по координатам",
+    ui25.hit_footer(zones25, 50, ui25.H() - ui25.FOOTER_H / 2) == 1
+        and ui25.hit_footer(zones25, ui25.W() - 50, ui25.H() - 10) == 2
+        and ui25.hit_footer(zones25, ui25.W() / 2, ui25.H() - 10) == 3
+        and ui25.hit_footer(zones25, ui25.W() / 2, 10) == nil)
+
+-- b) InfoMessage: постраничный перенос без порчи слов (старая оценка
+-- считала байты — кириллица удваивалась и колонка сжималась вдвое)
+local annotation25 = "Есть такой мир Марвел, в котором есть такой крайне " ..
+    "многогранный и противоречивый персонаж: Виктор Фон Дум. Крутой парень!"
+local long25 = annotation25
+for _ = 1, 11 do long25 = long25 .. " " .. annotation25 end -- ~31 строка > 27/страницу
+local pager25 = InfoMessage25:new{ text = long25 }
+pager25:ensure_pages()
+local words_orig, words_new = {}, {}
+for w in long25:gmatch("%S+") do words_orig[#words_orig + 1] = w end
+for w in table.concat(pager25._pages, "\n"):gmatch("%S+") do
+    words_new[#words_new + 1] = w
+end
+local words_same = #words_orig == #words_new
+for i = 1, #words_orig do
+    if words_orig[i] ~= words_new[i] then words_same = false end
+end
+check("info: UTF-8 вёрстка не ломает слова", words_same and #words_orig > 60)
+-- регрессия байтового подсчёта: строк должно быть заметно меньше, чем дала
+-- бы старая оценка (#байт x 0.55 высоты/байт / ширина)
+local old_byte_lines = math.ceil(#long25 * 0.55 * 24 / (600 - 32))
+local lines25 = 0
+for _, p in ipairs(pager25._pages) do
+    lines25 = lines25 + 1 + select(2, p:gsub("\n", ""))
+end
+check("info: кириллица больше не сжимает колонку вдвое",
+    lines25 < old_byte_lines / 1.5,
+    string.format("строк %d, байтовая оценка дала бы %d", lines25, old_byte_lines))
+pager25:paint()
+check("info: листание — 2 кнопки в футере", #pager25._foot == 2)
+pager25:handle_tap(ui25.W() - 50, ui25.H() - 10) -- «вперёд»
+check("info: «вперёд» листает страницу", pager25._page == 2)
+
+-- c) InfoMessage-окно-представление: кнопка в центре открывает список
+local opened25 = false
+local intro25 = InfoMessage25:new{
+    text = "Описание подборки и сводка.",
+    title = "Подборка — Тест",
+    action_text = "открыть список",
+    on_action = function() opened25 = true end,
+}
+intro25:paint()
+check("info: окно-представление — кнопка в центре футера",
+    #intro25._foot == 1 and intro25._foot[1].id == 3)
+intro25:handle_tap(ui25.W() / 2, ui25.H() - 10)
+check("info: тап по кнопке открывает список", opened25)
+
+-- d) Menu: книга — блок из 3 строк (название/автор/объём), футер с
+-- индикатором «N/M, пунктов: X», тап по книге открывает её
+local tapped25 = false
+local menu25 = Menu25:new{ title = "Подборка — Тест", item_table = {
+    { text = "Книга один", subtitle = "Автор один",
+      info = "100,00к зн. (2,50 а.л.)", callback = function() tapped25 = true end },
+    { text = "Простой пункт", callback = function() end },
+} }
+menu25:paint()
+check("menu: книга — блок с 2 доп. строками, обычный пункт отдельно",
+    #menu25._blocks == 2 and #menu25._blocks[1].lines == 2
+        and #menu25._blocks[2].lines == 0)
+check("menu: индикатор «N/M, пунктов» в центре футера",
+    ui25.hit_footer(menu25._foot, ui25.W() / 2, ui25.H() - 10) == 3)
+menu25:handle_tap(10, menu25._blocks[1].y0 + 5)
+check("menu: тап по книге вызывает её пункт", tapped25)
+
+-- e) main.lua: книга в списках = поля text/subtitle/info, не «• строка»
+local AuthorToday25 = require("main")
+local plugin25 = AuthorToday25:new()
+local row25 = plugin25:workRowMenuItem(
+    { id = 1, title = "Книга", author = "Автор", size = 100000 }, nil)
+check("main: строка книги — название/автор/объём отдельными полями",
+    row25.text == "Книга" and row25.subtitle == "Автор"
+        and type(row25.info) == "string" and row25.info:find("100,00к", 1, true) ~= nil
+        and type(row25.callback) == "function",
+    tostring(row25.info))
+
+-- f) вид библиотеки сохраняется и восстанавливается
+local lib25 = plugin25:ensureLibraryState()
+lib25.filter_status = "ongoing"
+lib25.sort = "title"
+plugin25:saveLibraryView()
+local saved25 = Storage:read("library_view")
+check("main: вид библиотеки записан",
+    saved25 and saved25.filter_status == "ongoing" and saved25.sort == "title")
+local lib2_25 = AuthorToday25:new():ensureLibraryState()
+check("main: вид библиотеки восстановлен в новом экземпляре",
+    lib2_25.filter_status == "ongoing" and lib2_25.sort == "title")
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
 -- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —

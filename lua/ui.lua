@@ -130,10 +130,12 @@ function ui.header(title, subtitle)
         -- раньше подзаголовок рисовался ниже шапки и ложился поверх
         -- первой строки body («двоение» текста)
         local tw = math.floor(w * 0.55)
+        -- подзаголовок тёмным: серый GRAY на светлой шапке e-ink читался
+        -- только под прямым светом (не видно «стр. 1/2» на скриншотах)
         host.draw_text(ui.MARGIN, 0, tw - ui.MARGIN, ui.HEADER_H,
             title, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
         host.draw_text(tw, 0, w - tw - ui.MARGIN, ui.HEADER_H,
-            subtitle, ui.ALIGN_RIGHT + ui.VALIGN_MIDDLE, ui.GRAY)
+            subtitle, ui.ALIGN_RIGHT + ui.VALIGN_MIDDLE, ui.DARK)
     else
         host.draw_text(ui.MARGIN, 0, w - 2 * ui.MARGIN, ui.HEADER_H,
             title, ui.ALIGN_LEFT + ui.VALIGN_MIDDLE, ui.BLACK)
@@ -166,6 +168,55 @@ end
 --[[ Простой футер без кнопок. ]]
 function ui.footer(text)
     return ui.footer_bar(nil, text)
+end
+
+--[[ Футер листания: две кнопки по краям («стр. назад» / «вперёд») и центр —
+либо пояснение (center_text строкой), либо третья кнопка (center_button).
+Кнопка: строка — активна (белая плашка); false — серая плашка без текста
+(недоступна, тапов не даёт); nil — не рисуется вовсе.
+Возвращает хит-зоны { {x0,x1,y0,y1,id=1..3} } для ui.hit_footer. ]]
+function ui.footer_buttons(left_text, right_text, center)
+    local w, h = ui.W(), ui.H()
+    local y0 = h - ui.FOOTER_H
+    host.fill_area(0, y0, w, ui.FOOTER_H, ui.LIGHT)
+    local bw = math.floor(w * 0.30)
+    local zones = {}
+    local function draw_btn(x0, text, id)
+        if text == nil then return end
+        local active = text ~= false
+        local label = active and tostring(text) or ""
+        host.fill_area(x0 + 4, y0 + 4, bw - 8, ui.FOOTER_H - 8,
+            active and ui.PAPER or ui.LIGHT)
+        if label ~= "" then
+            host.draw_text(x0 + 4, y0 + 4, bw - 8, ui.FOOTER_H - 8, label,
+                ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
+        end
+        zones[#zones + 1] = { x0 = x0, x1 = x0 + bw, y0 = y0, y1 = h, id = id }
+    end
+    draw_btn(ui.MARGIN, left_text, 1)
+    draw_btn(w - bw - ui.MARGIN, right_text, 2)
+    local cx0, cx1 = ui.MARGIN + bw, w - bw - ui.MARGIN
+    if type(center) == "string" and center ~= "" then
+        -- третья КНОПКА в центре («открыть список» у окон-представлений)
+        host.fill_area(cx0 + 4, y0 + 4, cx1 - cx0 - 8, ui.FOOTER_H - 8, ui.PAPER)
+        host.draw_text(cx0 + 4, y0 + 4, cx1 - cx0 - 8, ui.FOOTER_H - 8, center,
+            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.BLACK)
+        zones[#zones + 1] = { x0 = cx0, x1 = cx1, y0 = y0, y1 = h, id = 3 }
+    elseif center then
+        host.draw_text(cx0, y0, cx1 - cx0, ui.FOOTER_H, tostring(center),
+            ui.ALIGN_CENTER + ui.VALIGN_MIDDLE, ui.DARK)
+    end
+    return zones
+end
+
+--[[ id кнопки футера (1/2/3) по координатам тапа или nil. ]]
+function ui.hit_footer(zones, x, y)
+    for _, z in ipairs(zones or {}) do
+        if x >= z.x0 and x <= z.x1 and y >= z.y0 and y <= z.y1 then
+            return z.id
+        end
+    end
+    return nil
 end
 
 --[[ Список строк в области body.

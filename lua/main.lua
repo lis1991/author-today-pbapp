@@ -124,6 +124,21 @@ local function showTextInfo(text)
     showLongInfo(text)
 end
 
+--[[ Окно-представление ПЕРЕД списком (по требованию пользователя: сначала
+информация — описание, сводка, — и кнопка «открыть список», и только потом
+сам список). Это InfoMessage с action_text: длинный текст листается
+боковыми кнопками футера, кнопка в центре закрывает окно и вызывает
+on_action (открытие списка). ]]
+
+local function showListIntro(opts)
+    UIManager:show(InfoMessage:new{
+        text = opts.text,
+        title = opts.title,
+        action_text = _("открыть список"),
+        on_action = opts.on_action,
+    })
+end
+
 -- Распознаёт id книги из произвольной вставки: адрес страницы
 -- (…/work/12345, …/reader/12345) или просто число.
 local function parseWorkId(value)
@@ -895,13 +910,54 @@ function AuthorToday:ensureLibraryState()
             filter_status = nil,    -- finished | ongoing (nil = все)
             query = nil,            -- единый поиск по названию/автору/циклу
         }
+        -- Библиотека запоминает последний вид (по требованию пользователя):
+        -- полка, сортировка, фильтры и поиск переживают перезапуск приложения.
+        -- Снимок пишется при каждом изменении — см. saveLibraryView и вызовы
+        -- в radio-колбэках build*Items.
+        local saved = Storage:read("library_view")
+        if type(saved) == "table" then
+            self._lib.filter = saved.filter or self._lib.filter
+            self._lib.sort = saved.sort or self._lib.sort
+            self._lib.sort_dir = saved.sort_dir
+            self._lib.filter_form = saved.filter_form
+            self._lib.filter_genre = saved.filter_genre
+            self._lib.filter_status = saved.filter_status
+            self._lib.query = saved.query
+        end
     end
     return self._lib
 end
 
+-- Снимок вида библиотеки (полка/сортировка/фильтры/поиск) в настройки.
+-- Вызывается из каждого колбэка, меняющего lib.*, — восстанавливается
+-- в ensureLibraryState при следующем запуске.
+function AuthorToday:saveLibraryView()
+    local lib = self._lib
+    if not lib then return end
+    Storage:write("library_view", {
+        filter = lib.filter,
+        sort = lib.sort,
+        sort_dir = lib.sort_dir,
+        filter_form = lib.filter_form,
+        filter_genre = lib.filter_genre,
+        filter_status = lib.filter_status,
+        query = lib.query,
+    })
+end
+
 function AuthorToday:openLibraryBrowser()
-    self:ensureLibraryState()
-    self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
+    local lib = self:ensureLibraryState()
+    -- Окно-представление перед меню библиотеки (по требованию пользователя):
+    -- состояние и вид, кнопка «открыть список».
+    local info = T(_("Книг: %1 • отмечено: %2"), #lib.works, self:countSelectedWorks())
+    showListIntro{
+        title = _("Моя библиотека"),
+        text = info .. "\n\n" .. self:libraryViewLabel()
+            .. "\n\n" .. _("Вид (полка, сортировка, фильтры, поиск) сохраняется между запусками."),
+        on_action = function()
+            self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
+        end,
+    }
 end
 
 -- Пункты-«радиокнопки»: маркер «●» у выбранного значения. Выбор устанавливает
@@ -947,7 +1003,7 @@ function AuthorToday:buildShelfItems()
         { value = "Saved", label = SHELF_LABELS.Saved },
         { value = "Finished", label = SHELF_LABELS.Finished },
         { value = "Marked", label = SHELF_LABELS.Marked },
-    }, lib.filter, function(value) lib.filter = value end)
+    }, lib.filter, function(value) lib.filter = value self:saveLibraryView() end)
 end
 
 -- Подменю «Сортировка»: ключ и направление (по возрастанию/по убыванию).
@@ -956,14 +1012,14 @@ function AuthorToday:buildSortItems()
     local items = {}
     items[#items + 1] = infoItem(_("Ключ:"))
     for _, item in ipairs(self:radioItems(sortEntries(), lib.sort,
-        function(value) lib.sort = value end)) do
+        function(value) lib.sort = value self:saveLibraryView() end)) do
         items[#items + 1] = item
     end
     items[#items + 1] = infoItem(_("Направление: для дат — «новые/старые сверху», для названий и авторов — Я→А / А→Я."))
     for _, item in ipairs(self:radioItems({
         { value = "desc", label = _("По убыванию") },
         { value = "asc", label = _("По возрастанию") },
-    }, self:effectiveSortDir(lib.sort), function(value) lib.sort_dir = value end)) do
+    }, self:effectiveSortDir(lib.sort), function(value) lib.sort_dir = value self:saveLibraryView() end)) do
         items[#items + 1] = item
     end
     return items
@@ -983,7 +1039,7 @@ function AuthorToday:buildStatusFilterItems()
         { value = nil, label = _("Все") },
         { value = "finished", label = STATUS_LABELS.finished },
         { value = "ongoing", label = STATUS_LABELS.ongoing },
-    }, lib.filter_status, function(value) lib.filter_status = value end)
+    }, lib.filter_status, function(value) lib.filter_status = value self:saveLibraryView() end)
     if known < total then
         table.insert(items, 2, infoItem(T(_("Статус известен для %1 из %2 книг: при входе по кукам — только для скачанных; выполните вход по паролю/токену (Аккаунт → Вход), чтобы узнать статусы всех книг."),
             known, total)))
@@ -1009,7 +1065,7 @@ function AuthorToday:buildFormFilterItems()
     for _, form in ipairs(FORM_FILTERS) do
         entries[#entries + 1] = { value = form.value, label = form.label }
     end
-    return self:radioItems(entries, lib.filter_form, function(value) lib.filter_form = value end)
+    return self:radioItems(entries, lib.filter_form, function(value) lib.filter_form = value self:saveLibraryView() end)
 end
 
 --[[
@@ -1045,7 +1101,7 @@ function AuthorToday:buildGenreFilterItems()
         entries[#entries + 1] = { value = tonumber(genre.id), label = tostring(genre.title) }
     end
     local items = self:radioItems(entries, lib.filter_genre,
-        function(value) lib.filter_genre = value end)
+        function(value) lib.filter_genre = value self:saveLibraryView() end)
 
     -- жанры самих книг приходят вместе со списком библиотеки: если кеш
     -- собран старой версией плагина, подсказываем обновить список
@@ -1085,6 +1141,7 @@ function AuthorToday:editLibrarySearch()
         "фрагмент названия, имени автора или цикла", nil, function(value)
         value = ATUtils.trim(value or "")
         lib.query = value ~= "" and ATUtils.lower(value) or nil
+        self:saveLibraryView()
         self:refreshMenu()
     end)
 end
@@ -1214,6 +1271,7 @@ function AuthorToday:buildLibraryItems()
                 lib.filter_form = nil
                 lib.filter_genre = nil
                 lib.filter = "all"
+                self:saveLibraryView()
                 self:refreshMenu()
             end,
         }
@@ -1279,31 +1337,48 @@ end
 
 -- Открыть чистый список книг (из меню библиотеки).
 function AuthorToday:openLibraryList()
-    self:openSubmenu(_("Список книг"), self.buildLibraryListItems)
+    -- Окно-представление перед чистым списком книг (по требованию
+    -- пользователя): сколько показано и каким видом, кнопка «открыть список».
+    local lib = self:ensureLibraryState()
+    local shown = self:filteredLibraryWorks()
+    showListIntro{
+        title = _("Список книг"),
+        text = T(_("Показано: %1"), #shown) .. "\n\n"
+            .. self:libraryViewLabel()
+            .. (lib.query and ("\n\n" .. T(_("Поиск: «%1»"), lib.query)) or ""),
+        on_action = function()
+            self:openSubmenu(_("Список книг"), self.buildLibraryListItems)
+        end,
+    }
 end
 
--- Строка одной книги в списке: отметка, «скачана», полка, онгоинг, дата.
+-- Строка одной книги в списке библиотеки: отметка, «скачана», полка,
+-- онгоинг, дата — тоже ТРИ строки (название / автор / статусы), как в
+-- окнах циклов и подборок (см. workRowMenuItem).
 function AuthorToday:buildLibraryBookRow(view, selected)
     local work_id = tostring(view.id)
     local downloaded = Storage:getWork(work_id)
-    local title = authorTitleLabel(view.authorFIO, view.title, work_id)
-    local suffix = ""
-    if downloaded then suffix = suffix .. " • скачана" end
+    local title = view.title or work_id
+    local parts = {}
+    if downloaded then parts[#parts + 1] = _("скачана") end
     local shelf = shelfShortLabel(view.inLibraryState)
-    if shelf then suffix = suffix .. " • " .. shelf end
-    if view.isFinished == false then suffix = suffix .. " • онгоинг" end
+    if shelf then parts[#parts + 1] = shelf end
+    if view.isFinished == false then parts[#parts + 1] = _("онгоинг") end
     local server_progress = tonumber(view.lastChapterProgress)
     if server_progress and server_progress > 0 then
-        suffix = suffix .. " • сервер: " .. math.floor(server_progress) .. "%"
+        parts[#parts + 1] = T(_("сервер: %1%"), math.floor(server_progress))
     end
     local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
-    if updated then suffix = suffix .. " • обн. " .. updated end
+    if updated then parts[#parts + 1] = T(_("обн. %1"), updated) end
     return {
-        text = (selected[work_id] and "[v] " or "[   ] ") .. title .. suffix,
+        text = (selected[work_id] and "[v] " or "[   ] ") .. title,
+        subtitle = (view.authorFIO and view.authorFIO ~= "") and view.authorFIO or nil,
+        info = #parts > 0 and table.concat(parts, " • ") or nil,
         callback = function()
-            self:openSubmenu(title, function()
-                return self:buildLibraryWorkItems(view)
-            end)
+            self:openSubmenu(authorTitleLabel(view.authorFIO, title, work_id),
+                function()
+                    return self:buildLibraryWorkItems(view)
+                end)
         end,
     }
 end
@@ -1317,9 +1392,9 @@ function AuthorToday:buildLibraryListItems()
     local lib = self:ensureLibraryState()
     local shown = self:filteredLibraryWorks()
     local selected = selectedWorks()
-    local items = {
-        infoItem(T(_("Показано: %1 • %2"), #shown, self:libraryViewLabel())),
-    }
+    -- сводка «Показано: N • вид» переехала в окно-представление
+    -- (openLibraryList) — здесь только книги и «ничего не найдено»
+    local items = {}
     if #shown == 0 then
         items[#items + 1] = infoItem(lib.works and #lib.works > 0
             and _("Ничего не найдено по текущим фильтрам и поиску.")
@@ -1799,7 +1874,10 @@ local function sortCollectionRows(rows, sort_value)
 end
 
 -- Строка одного списка («окно цикла/подборки/произведений автора»):
--- короткая сводка + тап открывает меню книги с действиями библиотеки.
+-- тап открывает меню книги с действиями библиотеки. По требованию
+-- пользователя книга в списках — ТРИ строки: название, автор, объём
+-- (поля text/subtitle/info рисует koshim/menu.lua блоком с тонким
+-- разделителем), а не «Автор — Название • объём» одной рвущейся строкой.
 function AuthorToday:workRowMenuItem(row, prefix)
     local lib_work = {
         id = row.id,
@@ -1810,16 +1888,20 @@ function AuthorToday:workRowMenuItem(row, prefix)
         lastUpdateTime = row.lastUpdateTime or row.update_time,
         lastChapterProgress = row.lastChapterProgress,
     }
-    local label = (prefix or "") .. authorTitleLabel(lib_work.authorFIO, lib_work.title, tostring(row.id))
-    local suffix = ""
-    if Storage:getWork(tostring(row.id)) then suffix = suffix .. " • скачана" end
+    local parts = {}
+    if Storage:getWork(tostring(row.id)) then parts[#parts + 1] = _("скачана") end
     local shelf = shelfShortLabel(lib_work.inLibraryState)
-    if shelf then suffix = suffix .. " • " .. shelf end
-    if lib_work.isFinished == false then suffix = suffix .. " • онгоинг" end
+    if shelf then parts[#parts + 1] = shelf end
+    if lib_work.isFinished == false then parts[#parts + 1] = _("онгоинг") end
     -- объём в двух форматах (знаки человеко-читаемо + а.л.)
-    if row.size then suffix = suffix .. " • " .. (sizeLabel(row.size, row.sheets) or tostring(row.size)) end
+    if row.size then
+        parts[#parts + 1] = sizeLabel(row.size, row.sheets) or tostring(row.size)
+    end
     return {
-        text = label .. suffix,
+        text = (prefix or "") .. tostring(lib_work.title or row.id),
+        subtitle = (lib_work.authorFIO and lib_work.authorFIO ~= "")
+            and lib_work.authorFIO or nil,
+        info = #parts > 0 and table.concat(parts, " • ") or nil,
         callback = function()
             self:openSubmenu(lib_work.title or tostring(row.id), function()
                 return self:buildLibraryWorkItems(lib_work)
@@ -2155,42 +2237,48 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
             next_page = nil,       -- страница цикла отдаёт список целиком
         }
         local title = series.title or series_title or T(_("Цикл №%1"), series_id)
-        self:openSubmenu(T(_("Цикл — %1"), title), function()
-            local items = {}
-            -- по требованию пользователя: 2-я строка меню цикла не влезала —
-            -- разбиваем сводку на отдельные строки (по строке на факт)
-            pushInfoRows(items,
-                series.status and T(_("Статус: %1"), series.status),
-                series.published_time and T(_("Опубликован: %1"),
-                    formatIsoDate(series.published_time) or series.published_time),
-                series.updated_time and T(_("Обновлён: %1"),
-                    formatIsoDate(series.updated_time) or series.updated_time),
-                T(_("Книг в цикле: %1"), #series.works)
-            )
-            if #items == 0 then
-                items[#items + 1] = infoItem(T(_("Книг в цикле: %1"), #series.works))
-            end
-            if series.description and series.description ~= "" then
-                items[#items + 1] = {
-                    text = _("Описание цикла (показать)"),
-                    callback = function()
-                        showTextInfo(series.description)
-                    end,
-                }
-            end
-            if series.author_login then
-                items[#items + 1] = {
-                    text = _("Страница автора цикла"),
-                    callback = function()
-                        self:openAuthorWindow(series.author_login)
-                    end,
-                }
-            end
-            for _, item in ipairs(buildRowListItems(state.rows, state, self)) do
-                items[#items + 1] = item
-            end
-            return items
-        end)
+        -- Окно-представление ПЕРЕД списком (по требованию пользователя):
+        -- сводка и описание цикла, кнопка «открыть список»; в самом списке
+        -- остаются только навигация, книги и кнопки.
+        local info_lines = {}
+        if series.status and series.status ~= "" then
+            info_lines[#info_lines + 1] = T(_("Статус: %1"), series.status)
+        end
+        if series.published_time then
+            info_lines[#info_lines + 1] = T(_("Опубликован: %1"),
+                formatIsoDate(series.published_time) or series.published_time)
+        end
+        if series.updated_time then
+            info_lines[#info_lines + 1] = T(_("Обновлён: %1"),
+                formatIsoDate(series.updated_time) or series.updated_time)
+        end
+        info_lines[#info_lines + 1] = T(_("Книг в цикле: %1"), #series.works)
+        local intro_text = table.concat(info_lines, "\n")
+        if series.description and series.description ~= "" then
+            intro_text = intro_text .. "\n\n" .. series.description
+        end
+        local list_title = T(_("Цикл — %1"), title)
+        showListIntro{
+            title = list_title,
+            text = intro_text,
+            on_action = function()
+                self:openSubmenu(list_title, function()
+                    local items = {}
+                    if series.author_login then
+                        items[#items + 1] = {
+                            text = _("Страница автора цикла"),
+                            callback = function()
+                                self:openAuthorWindow(series.author_login)
+                            end,
+                        }
+                    end
+                    for _, item in ipairs(buildRowListItems(state.rows, state, self)) do
+                        items[#items + 1] = item
+                    end
+                    return items
+                end)
+            end,
+        }
     end)
 end
 
@@ -2315,37 +2403,41 @@ function AuthorToday:openCollectionWindow(collection_id)
                 self:refreshMenu()
             end)
         end
-        self:openSubmenu(T(_("Подборка — %1"), state.title or tostring(collection_id)),
-            function()
-                return self:buildCollectionItems(state)
-            end)
+        -- Окно-представление ПЕРЕД списком (по требованию пользователя):
+        -- описание, теги и сводка — тут; список открывается кнопкой.
+        local info_lines = {
+            T(_("Книг загружено: %1"), #state.rows),
+        }
+        if state.loaded_pages > 0 then
+            info_lines[#info_lines + 1] = T(_("страниц: %1"), state.loaded_pages)
+        end
+        if state.author_name and state.author_name ~= "" then
+            info_lines[#info_lines + 1] = T(_("Составитель: %1"), state.author_name)
+        end
+        if state.tags and #state.tags > 0 then
+            info_lines[#info_lines + 1] = T(_("Теги: %1"), table.concat(state.tags, ", "))
+        end
+        local intro_text = table.concat(info_lines, "\n")
+        if state.description and state.description ~= "" then
+            intro_text = intro_text .. "\n\n" .. state.description
+        end
+        local list_title = T(_("Подборка — %1"), state.title or tostring(collection_id))
+        showListIntro{
+            title = list_title,
+            text = intro_text,
+            on_action = function()
+                self:openSubmenu(list_title, function()
+                    return self:buildCollectionItems(state)
+                end)
+            end,
+        }
     end)
 end
 
 function AuthorToday:buildCollectionItems(state)
     local items = {}
-    -- сводка — по строке на факт (длинные строки обрезаются KOReader'ом)
-    pushInfoRows(items,
-        state.title and T(_("«%1»"), state.title),
-        T(_("Книг загружено: %1"), #state.rows),
-        state.loaded_pages > 0 and T(_("страниц: %1"), state.loaded_pages)
-    )
-    if #items == 0 then
-        items[#items + 1] = infoItem(T(_("Книг загружено: %1"), #state.rows))
-    end
-    if state.description and state.description ~= "" then
-        items[#items + 1] = {
-            text = _("Описание подборки (показать)"),
-            callback = function()
-                -- раньше showInfo(…, 0) закрывал окно мгновенно (timeout 0
-                -- признавался «указан» и перекрывал пятисекундный дефолт);
-                -- описание должно оставаться на экране, пока не закроет читатель
-                showTextInfo(state.description)
-            end,
-        }
-    end
-    -- автор (создатель) подборки — по требованию пользователя: в подборках
-    -- и циклах есть кнопка перехода к автору (у цикла она была уже)
+    -- сводка, описание и теги переехали в окно-представление
+    -- (openCollectionWindow); здесь — автор, сортировка и книги
     if state.author_login and state.author_login ~= "" then
         items[#items + 1] = {
             text = state.author_name and state.author_name ~= ""
@@ -2355,10 +2447,6 @@ function AuthorToday:buildCollectionItems(state)
                 self:openAuthorWindow(state.author_login)
             end,
         }
-    end
-    if state.tags and #state.tags > 0 then
-        -- теги подборки в несколько строк (как теги книги на «О книге»)
-        pushTagRows(items, state.tags)
     end
 
     -- сортировка списка (радио-пункт с текущим значением)

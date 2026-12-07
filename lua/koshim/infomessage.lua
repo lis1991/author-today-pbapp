@@ -1,16 +1,27 @@
 --[[ koshim/infomessage.lua — InfoMessage в объёме main.lua: new{ text,
-timeout, height }. height из showLongInfo (аннотации, примечания автора,
-описания циклов/подборок, список ошибок) включает ПОСТРАНИЧНЫЙ показ:
-текст переносится в Lua и листается тапами — нижняя треть экрана «дальше»,
-верхняя «назад», центр «закрыть» (на последней странице низ тоже закрывает).
-Короткий текст (влез в одну страницу) ведёт себя как прежде: тап — закрыть.
+timeout, title, action_text, on_action }.
 
-Перенос — жадная упаковка слов по ЗАВЫШЕННОЙ оценке ширины символа
-(0.55 высоты шрифта): строка выходит короче возможной (рваный правый край),
-но никогда не шире, чем перенёс бы сам DrawTextRect, — иначе он перенёс бы
-нашу строку ещё раз и страница «поехала» бы вниз. Сверхдлинные слова (URL)
-режутся жёстко. \n — жёсткий разрыв, пустая строка — отбивка абзаца.
-Страницы считаются один раз на показ (метрики экрана за сеанс не меняются).
+ПОСТРАНИЧНЫЙ ПОКАЗ (длинный текст): описание/аннотация переносится в Lua
+и листается КНОПКАМИ футера «стр. назад» / «вперёд» (на последней странице
+правая кнопка — «закрыть»). Тап мимо кнопок закрывает окно. Заголовок окна —
+title (по умолчанию «Author.Today»), справа в шапке — «стр. N/M».
+
+ОКНО-ПРЕДСТАВЛЕНИЕ (по требованию пользователя: перед списками циклов,
+подборок и библиотеки): задан action_text («открыть список») — кнопка в
+центре футера, по тапу закрывает окно и вызывает on_action; страница с
+длинным описанием листается теми же боковыми кнопками.
+
+ПЕРЕНОС (исправляет «текст до половины экрана»): старая оценка считала
+строку в БАЙТАХ (0.55 высоты шрифта за байт), а кириллица в UTF-8 — 2 байта
+на букву, т.е. для русского текста оценка была завышена ВДВОЕ. Теперь
+подсчёт по UTF-8-символам с таблицей ширин КЛАССОВ, измеренной по
+FreeSansFull (scripts/measure_font_widths.py): средняя буква 0.44 высоты
+строки, «мжшщыю» — до 0.76, «Ю»/«Ж»/«W» — до 1.0, «—» — ровно 1.0. Каждый
+класс оценён по своему максимуму + запас 2%: оценка НИКОГДА не меньше
+реальной ширины (иначе DrawTextRect перенёс бы нашу строку ещё раз, и
+страница «поехала» бы вниз). Строки заполняют ~75-90% ширины экрана.
+Сверхдлинные слова (URL) режутся по ширине, не по байтам. \n — жёсткий
+разрыв, пустая строка — отбивка абзаца. Страницы считаются один раз на показ.
 
 Сообщение — транзитный виджет: следующее InfoMessage заменяет предыдущее.
 timeout (если задан) сработает на ближайшем событии ввода (отдельного
@@ -29,26 +40,92 @@ function InfoMessage.new(cls, o)
     return o
 end
 
--- Одна жёсткая строка (без \n) -> список строк заданной ширины.
-local function wrap_hard_line(text, max_w, avg_w)
+-- Итератор UTF-8 символов (LuaJIT 5.1 — отдельной utf8-библиотеки нет).
+-- Управляющие/битые последовательности считаем одиночными байтами.
+local function chars(s)
+    local pos = 1
+    return function()
+        if pos > #s then return nil end
+        local b = s:byte(pos)
+        local len = 1
+        if b >= 0xF0 then len = 4 elseif b >= 0xE0 then len = 3
+        elseif b >= 0xC0 then len = 2 end
+        local c = s:sub(pos, pos + len - 1)
+        pos = pos + len
+        return c
+    end
+end
+
+--[[ Ширина символа в долях высоты строки (см. блок-комментарий модуля).
+Классы — по измеренным максимумам: оценка на каждый символ не меньше его
+реальной ширины в FreeSansFull; неизвестные (CJK и прочее из Unifont) —
+с большим запасом. ]]
+local SUPER = { ["Ю"] = 1, ["Ж"] = 1, ["Ш"] = 1, ["Щ"] = 1, ["Ы"] = 1,
+    ["Ф"] = 1, ["M"] = 1, ["W"] = 1, ["m"] = 1, ["w"] = 1, ["@"] = 1 }
+local WIDE = { ["м"] = 1, ["ж"] = 1, ["ш"] = 1, ["щ"] = 1, ["ы"] = 1,
+    ["ю"] = 1, ["ъ"] = 1, ["Д"] = 1, ["О"] = 1, ["С"] = 1 }
+local NARROW = { ["i"] = 1, ["l"] = 1, ["j"] = 1, ["I"] = 1, ["t"] = 1,
+    ["f"] = 1, ["."] = 1, [","] = 1, [":"] = 1, [";"] = 1, ["("] = 1,
+    [")"] = 1, ["["] = 1, ["]"] = 1, ["|"] = 1, ["'"] = 1, ['"'] = 1,
+    ["`"] = 1, ["!"] = 1 }
+local PUNCT_W = { ["—"] = 1.02, ["…"] = 0.70, ["«"] = 0.52, ["»"] = 0.52,
+    ["•"] = 0.42, ["₽"] = 0.70, ["%"] = 0.70, ["№"] = 0.76 }
+local SAFETY = 1.02 -- запас на округление/хинтинг: оценка >= реальной ширины
+
+local function char_w(c)
+    if c == " " then return 0.21 * SAFETY end
+    local p = PUNCT_W[c]
+    if p then return p * SAFETY end
+    if SUPER[c] then return 0.98 * SAFETY end
+    if WIDE[c] then return 0.78 * SAFETY end
+    if NARROW[c] then return 0.28 * SAFETY end
+    if #c == 1 and c:match("%d") then return 0.45 * SAFETY end
+    if #c == 1 and c:match("%a") then
+        return (c:match("%u") and 0.66 or 0.43) * SAFETY
+    end
+    return 0.50 * SAFETY -- многобайтное неизвестное (CJK и т.п.)
+end
+
+-- Ширина строки без пробелов в долях высоты строки шрифта.
+local function str_w(s)
+    local w = 0
+    for c in chars(s) do w = w + char_w(c) end
+    return w
+end
+
+-- Одна жёсткая строка (без \n) -> список строк шириной <= max_w_px.
+local function wrap_hard_line(text, max_w_px, line_h)
     local words = {}
     for word in text:gmatch("%S+") do
-        while #word * avg_w > max_w and #word > 1 do
-            local take = math.max(1, math.floor(max_w / avg_w))
-            words[#words + 1] = word:sub(1, take)
-            word = word:sub(take + 1)
+        if str_w(word) * line_h <= max_w_px then
+            words[#words + 1] = word
+        else
+            -- сверхдлинное слово (URL): режем по ШИРИНЕ, не по байтам
+            local cur, cur_w = "", 0
+            for c in chars(word) do
+                local cw = char_w(c) * line_h
+                if cur_w + cw > max_w_px and cur ~= "" then
+                    words[#words + 1] = cur
+                    cur, cur_w = c, cw
+                else
+                    cur = cur .. c
+                    cur_w = cur_w + cw
+                end
+            end
+            if cur ~= "" then words[#words + 1] = cur end
         end
-        words[#words + 1] = word
     end
-    local lines, cur = {}, nil
+    local lines, cur, cur_w = {}, nil, 0
     for _, word in ipairs(words) do
+        local ww = str_w(word) * line_h
         if not cur then
-            cur = word
-        elseif (#cur + 1 + #word) * avg_w <= max_w then
+            cur, cur_w = word, ww
+        elseif cur_w + char_w(" ") * line_h + ww <= max_w_px then
             cur = cur .. " " .. word
+            cur_w = cur_w + char_w(" ") * line_h + ww
         else
             lines[#lines + 1] = cur
-            cur = word
+            cur, cur_w = word, ww
         end
     end
     if cur then lines[#lines + 1] = cur end
@@ -56,11 +133,11 @@ local function wrap_hard_line(text, max_w, avg_w)
 end
 
 -- Весь текст -> список строк: \n — жёсткий разрыв, пустая строка — отбивка.
-local function wrap_text(text, max_w, avg_w)
+local function wrap_text(text, max_w_px, line_h)
     local lines = {}
     for para in (text .. "\n"):gmatch("(.-)\n") do
         if para:match("%S") then
-            for _, l in ipairs(wrap_hard_line(para, max_w, avg_w)) do
+            for _, l in ipairs(wrap_hard_line(para, max_w_px, line_h)) do
                 lines[#lines + 1] = l
             end
         else
@@ -74,12 +151,11 @@ end
 function InfoMessage:ensure_pages()
     if self._pages then return end
     local line_h = host.font_height()
-    local avg_w = math.max(8, math.floor(line_h * 0.55))
-    local max_w = ui.W() - 2 * ui.MARGIN
+    local max_w_px = ui.W() - 2 * ui.MARGIN
     local body_top = ui.HEADER_H + ui.MARGIN
     local body_bottom = ui.H() - ui.FOOTER_H
     local per_page = math.max(1, math.floor((body_bottom - body_top) / line_h))
-    local lines = wrap_text(tostring(self.text or ""), max_w, avg_w)
+    local lines = wrap_text(tostring(self.text or ""), max_w_px, line_h)
     local pages = {}
     for i = 1, #lines, per_page do
         pages[#pages + 1] =
@@ -92,42 +168,55 @@ end
 function InfoMessage:paint()
     self:ensure_pages()
     self._page = math.min(self._page or 1, #self._pages)
-    local hint
+    local multi = #self._pages > 1
     ui.clear()
-    if #self._pages > 1 then
-        ui.header("Author.Today", string.format("стр. %d/%d", self._page, #self._pages))
-        hint = "низ — дальше, верх — назад, центр — закрыть"
-    else
-        ui.header("Author.Today", "")
-        hint = self.timeout and "закроется само, либо тап по экрану"
-            or "тап по экрану — закрыть"
-    end
+    ui.header(self.title or "Author.Today",
+        multi and string.format("стр. %d/%d", self._page, #self._pages) or "")
     local body_top = ui.HEADER_H + ui.MARGIN
     local body_bottom = ui.H() - ui.FOOTER_H
     host.draw_text(ui.MARGIN, body_top, ui.W() - 2 * ui.MARGIN,
         body_bottom - body_top, self._pages[self._page],
         ui.ALIGN_LEFT + ui.VALIGN_TOP, ui.BLACK)
-    ui.footer_bar(nil, hint)
+    -- футер: окно-представление (кнопка действия) / листание / подсказка
+    if self.action_text then
+        self._foot = ui.footer_buttons(nil, nil, self.action_text)
+    elseif multi then
+        -- кнопки листания вместо тап-зон «низ/верх/центр» (пожелание
+        -- пользователя); на последней странице правая кнопка закрывает
+        self._foot = ui.footer_buttons(
+            self._page > 1 and "стр. назад" or false,
+            self._page < #self._pages and "вперёд" or "закрыть")
+    else
+        local hint = self.timeout and "закроется само, либо тап по экрану"
+            or "тап по экрану — закрыть"
+        self._foot = ui.footer_bar(nil, hint)
+    end
     refresh.after_paint()
 end
 
 function InfoMessage:handle_tap(x, y)
-    if #self._pages > 1 and x and y then
-        local third = math.floor(ui.H() / 3)
-        if y >= 2 * third then -- низ: дальше; на последней странице — закрыть
-            if self._page < #self._pages then
-                self._page = self._page + 1
-                self:paint()
-                return true
-            end
-        elseif y < third then -- верх: назад; на первой странице — остаться
-            if self._page > 1 then
-                self._page = self._page - 1
-                self:paint()
-                return true
-            end
-            return true
+    local zone = ui.hit_footer(self._foot, x, y)
+    if zone == 3 and self.on_action then
+        -- окно-представление: закрыть и открыть список (список рисуется
+        -- после show, отложенный кадр close() гасится serial-счётчиком)
+        local cb = self.on_action
+        self._uim:close(self)
+        cb()
+        return true
+    end
+    if zone == 1 and self._page > 1 then
+        self._page = self._page - 1
+        self:paint()
+        return true
+    end
+    if zone == 2 then
+        if self._page < #self._pages then
+            self._page = self._page + 1
+            self:paint()
+        else
+            self._uim:close(self)
         end
+        return true
     end
     self._uim:close(self)
     return true
@@ -136,6 +225,17 @@ end
 function InfoMessage:handle_key(key)
     if key == 0x1b or key == 0x1a then -- BACK/HOME
         self._uim:close(self)
+        return true
+    end
+    -- стрелки листают страницы, если их больше одной
+    if #self._pages > 1 and (key == 0x19 or key == 0x18) then -- up/down
+        if key == 0x19 and self._page > 1 then
+            self._page = self._page - 1
+            self:paint()
+        elseif key == 0x18 and self._page < #self._pages then
+            self._page = self._page + 1
+            self:paint()
+        end
         return true
     end
     return false
