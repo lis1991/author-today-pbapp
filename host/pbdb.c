@@ -28,6 +28,12 @@
  * Все параметры SQL биндятся (никаких конкатенаций путей/имён файлов).
  * Значения с дробной частью биндятся double, целые — int64.
  */
+
+/* RTLD_DEFAULT в dlfcn.h объявлен безусловно только в свежих glibc (2.34+);
+ * в тулчейне PocketBook (glibc 2.9) он спрятан под __USE_GNU, поэтому
+ * _GNU_SOURCE должен быть определён ДО первого системного #include. */
+#define _GNU_SOURCE
+
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
