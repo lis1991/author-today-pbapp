@@ -506,8 +506,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: continuous
-          name: 'atsync — commit ${{ github.sha }}'
+          tag_name: continuous_${{ github.run_number }}
+          name: 'atsync — commit ${{ github.run_number }}
           body: |
             Автосборка №${{ github.run_number }}, commit ${{ github.sha }}.
             Цель: ${{ steps.inp.outputs.target }}.
