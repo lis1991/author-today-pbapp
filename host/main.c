@@ -424,33 +424,41 @@ static int l_time(lua_State *L) { lua_pushinteger(L, (lua_Integer)time(NULL)); r
 static int l_quit(lua_State *L) { (void)L; CloseApp(); return 0; }
 
 /* host.open_book(path) -> boolean — открыть книгу СИСТЕМНОЙ читалкой.
- * inkview.h: void OpenBook(int argc, char *argv[], char *origbook);
- * канонический вызов: argv = {"@BR", path, NULL}, origbook = NULL.
- * Через dlsym (как iv_sleep из 0006): на прошивке без символа динамический
- * линкер сломал бы сам запуск бинаря, а так вернём false — koshim-заглушка
- * ReaderUI кинет ошибку, и плагин покажет своё штатное «Не удалось открыть
- * файл». Читалку НЕ сопровождаем CloseApp: прошивка сама переключает задачи;
- * если она вернёт нас из книги, перерисовку сделает EVT_SHOW. */
+ * inkview.h (SDK 612/519/517): int OpenBook(const char *path,
+ * const char *parameters, int flags); parameters — упакованный блоб
+ * (PackParameters), NULL = без параметров; flags = 0. Канонический вызов
+ * подтверждён рабочей обёрткой dennwc/inkview (utils.go:143):
+ * C.OpenBook(cPath, nil, 0).
+ * ИСТОРИЯ БАГА: раньше звали по сигнатуре старого SDK B288 — void
+ * OpenBook(int argc, char *argv[], char *origbook) с argv={"@BR", path} —
+ * а у прошивки в этом месте const char *path: первым аргументом ушёл
+ * мусорный указатель argc=2, читалка не могла открыть книгу и выкидывала
+ * на домашний экран.
+ * Через dlsym (как iv_sleep из 0006): на прошивке без символа вернём false —
+ * koshim-заглушка ReaderUI кинет ошибку, и плагин покажет своё штатное
+ * «Не удалось открыть файл». Читалку НЕ сопровождаем CloseApp: прошивка
+ * сама переключает задачи; если она вернёт нас из книги, перерисовку
+ * сделает EVT_SHOW. Возврат: ret < 0 — ошибка прошивки (false для Lua). */
 static int l_open_book(lua_State *L)
 {
-    static void (*p_open_book)(int, char **, char *) = NULL;
+    static int (*p_open_book)(const char *, const char *, int) = NULL;
     static int resolved = 0;
     const char *path = luaL_checkstring(L, 1);
 
     if (!resolved) {
         resolved = 1;
-        p_open_book = (void (*)(int, char **, char *))dlsym(RTLD_DEFAULT, "OpenBook");
+        p_open_book = (int (*)(const char *, const char *, int))
+            dlsym(RTLD_DEFAULT, "OpenBook");
         logmarkf("OpenBook: %s", p_open_book ? "dlsym ok — книги открываются системной читалкой"
                                              : "нет в libinkview — открытие книг недоступно");
     }
     if (!p_open_book) { lua_pushboolean(L, 0); return 1; }
 
     {
-        char *argv[] = { (char *)"@BR", (char *)path, NULL };
-        p_open_book(2, argv, NULL);
+        int ret = p_open_book(path, NULL, 0);
+        logmarkf("OpenBook: path='%s' ret=%d", path, ret);
+        lua_pushboolean(L, ret >= 0);
     }
-    c_log("OpenBook: системная читалка запущена: %s", path);
-    lua_pushboolean(L, 1);
     return 1;
 }
 
@@ -734,9 +742,11 @@ static ibitmap *embedded_icon(void)
  * экрана/«Crash». Рисуем только на EVT_SHOW (канонический момент отрисовки). */
 static void draw_bootstrap_error(const char *err)
 {
-    /* Тот же приоритет, что и в Lua-UI (ui.lua): пакетные TTF из каталога
-     * приложения, затем прошивочный Liberation (на U632 его может не быть). */
+    /* Тот же приоритет, что и в Lua-UI (ui.lua): слитный FreeSansFull
+     * (пер-глифовый фолбэк из Unifont), затем пакетные TTF по одному,
+     * затем прошивочный Liberation (на U632 его может не быть). */
     static const char *const boot_fonts[] = {
+        AT_APP_DIR "/lua/FreeSansFull.ttf",
         AT_APP_DIR "/lua/FreeSans.ttf",
         AT_APP_DIR "/lua/UnifontExMono.ttf",
         "Liberation",

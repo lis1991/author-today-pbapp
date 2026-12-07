@@ -412,8 +412,14 @@ local ok_show, err_show = pcall(app.on_event, 23, 0, 0)   -- EVT_SHOW
 check("app.on_event(EVT_INIT/EVT_SHOW) без падений", ok_init and ok_show,
     tostring(err_init or err_show))
 check("ui: шрифт установлен на мок-хосте", mock_state.font and mock_state.font.size > 0)
-check("ui: пакетный шрифт выбран по приоритету — FreeSans.ttf",
-      mock_state.font and tostring(mock_state.font.name):match("FreeSans%.ttf$") ~= nil,
+-- Приоритет: слитный FreeSansFull.ttf (пер-глифовый фолбэк), если файл
+-- лежит в lua/ (в патче 0021 бинарник не входит — его кладут отдельно),
+-- без него цепочка падает на FreeSans.ttf (прежнее поведение).
+local has_full = mock_host.fs_mode(root .. "/lua/FreeSansFull.ttf") == "file"
+local want_font = has_full and "FreeSansFull%.ttf$" or "FreeSans%.ttf$"
+check("ui: пакетный шрифт выбран по приоритету — " ..
+          (has_full and "FreeSansFull.ttf" or "FreeSans.ttf"),
+      mock_state.font and tostring(mock_state.font.name):match(want_font) ~= nil,
       mock_state.font and mock_state.font.name)
 check("app: EVT_INIT/EVT_SHOW доводят отрисовку до host.update", #update_log > 0)
 
