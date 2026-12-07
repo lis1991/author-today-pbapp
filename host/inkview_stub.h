@@ -151,6 +151,10 @@ int IsTouchScreenEnabled(void);
 int get_keylock();
 char *GetDeviceModel();
 char *GetSoftwareVersion();
+
+/* Профили (вызывается из pbdb.c через dlsym — для desktop-check хватает
+ * объявления; символ есть в прошивочных libinkview.so 6.x) */
+char *GetCurrentProfile(void);
 taskinfo *GetTaskInfo(int task);
 
 /* Задачи/иконка (inkview.h 612) */

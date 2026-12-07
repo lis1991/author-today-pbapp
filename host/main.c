@@ -58,6 +58,14 @@
 /* HTTP-биндинг из http.c (curl) */
 int l_http_request(lua_State *L);
 
+/* SQLite-биндинг из pbdb.c (системная база PocketBook — прогресс чтения) */
+int l_db_open(lua_State *L);
+int l_db_query(lua_State *L);
+int l_db_exec(lua_State *L);
+int l_db_close(lua_State *L);
+int l_db_current_profile(lua_State *L);
+void pbdb_init(lua_State *L);
+
 /* Общий журнал приложения (crashlog.c): <папка данных>/atsync.log — в нём
  * и вехи старта/CRASH/подробный debug, и строки host.log (c_log ниже). */
 void crashlog_install(void);
@@ -836,10 +844,17 @@ static int handler(int type, int par1, int par2)
                     { "fs_rmdir",      l_fs_rmdir },
                     { "fs_remove",     l_fs_remove },
                     { "http_request",  l_http_request }, /* http.c */
+                    { "db_open",       l_db_open }, /* pbdb.c — системная база */
+                    { "db_query",      l_db_query },
+                    { "db_exec",       l_db_exec },
+                    { "db_close",      l_db_close },
+                    { "current_profile", l_db_current_profile },
                     { NULL, NULL },
                 };
                 luaL_register(G_L, "host", host_lib);
                 lua_pop(G_L, 1);
+                /* метатаблица handle'ов SQLite (host.db_open) — __gc закрывает базу */
+                pbdb_init(G_L);
             }
             /* package.path = <exec_dir>/lua/?.lua;<exec_dir>/?.lua;<старый> */
             lua_getglobal(G_L, "package");

@@ -11,7 +11,9 @@ host (C) + shim/preload.lua + модули плагина:
   5. импорт cookie-jar (Netscape) + веб-библиотека по фикстурам плагина;
   6. скачивание главы: JSON + reader-secret + расшифровка == эталону;
   7. сборка FB2 и fileName;
-  8. app.lua грузится и отрабатывает EVT_INIT/EVT_SHOW на мок-хосте.
+  8. app.lua грузится и отрабатывает EVT_INIT/EVT_SHOW на мок-хосте;
+  9. pb_progress — мост прогресса к базе PocketBook (explorer-3.db):
+     арбитраж «самый свежий», без эха, INSERT/UPDATE, cpage=0, выключатель.
 
 Запуск: luajit tests/smoke_test.lua
 ]]
@@ -153,6 +155,86 @@ local mock_host = {
     fs_mkdir = function(p) os.execute("mkdir '" .. p .. "' 2>/dev/null") end,
     fs_rmdir = function(p) os.execute("rmdir '" .. p .. "' 2>/dev/null") end,
     fs_remove = function(p) os.remove(p) end,
+
+    -- ----------------------------------------------------------------
+    -- Фейковая база explorer-3.db (системная библиотека PocketBook):
+    -- folders/files/books_settings + профиль. Диспетчеризация по префиксу
+    -- SQL из pb_progress.lua (тот же контракт, что у host/pbdb.c).
+    -- ----------------------------------------------------------------
+    current_profile = function() return "Basic" end,
+}
+
+local pb_db = {
+    folders = {},                 -- [путь] = folder_id
+    files = {},                   -- [folder_id .. "|" .. filename] = book_id
+    profiles = { Basic = 1 },
+    books = {},                   -- [book_id .. "|" .. profileid] = { cpage, npage, completed, opentime }
+}
+
+local function pb_key(bookid, pid)
+    return tostring(bookid) .. "|" .. tostring(pid)
+end
+
+mock_host.db_open = function(path, busy)
+    if path ~= "/mnt/ext1/system/explorer-3/explorer-3.db" then
+        return nil, "mock: нет такой базы"
+    end
+    return { fake = true, busy = busy }
+end
+mock_host.db_close = function() end
+mock_host.db_query = function(_, sql, ...)
+    local params = { ... }
+    if sql:find("SELECT f.book_id", 1, true) then
+        local fid = pb_db.folders[params[1]]
+        local id = fid and pb_db.files[fid .. "|" .. params[2]]
+        return id and { { id } } or {}
+    elseif sql:find("SELECT id FROM profiles", 1, true) then
+        local id = pb_db.profiles[params[1]]
+        return id and { { id } } or {}
+    elseif sql:find("SELECT cpage", 1, true) then
+        local row = pb_db.books[pb_key(params[1], params[2])]
+        return row and { { row.cpage, row.npage, row.completed, row.opentime } } or {}
+    elseif sql:find("SELECT npage", 1, true) then
+        local row = pb_db.books[pb_key(params[1], params[2])]
+        return row and { { row.npage } } or {}
+    end
+    return {}
+end
+mock_host.db_exec = function(_, sql, ...)
+    local params = { ... }
+    if sql:find("UPDATE books_settings", 1, true) then
+        local row = pb_db.books[pb_key(params[4], params[5])]
+        if not row then return 0 end
+        row.cpage, row.completed, row.opentime = params[1], params[2], params[3]
+        return 1
+    elseif sql:find("INSERT INTO books_settings", 1, true) then
+        pb_db.books[pb_key(params[1], params[2])] = {
+            cpage = params[3], npage = params[4],
+            completed = params[5], opentime = params[6],
+        }
+        return 1
+    end
+    return 0
+end
+
+-- системная база «существует» только в моке
+local real_fs_mode = mock_host.fs_mode
+mock_host.fs_mode = function(p)
+    if p == "/mnt/ext1/system/explorer-3/explorer-3.db" then return "file" end
+    return real_fs_mode(p)
+end
+
+-- маршруты POST-эндпоинтов прогресса/полки — чтобы клиент дошёл до записи
+-- запроса в requests_seen без ретраев
+mock_routes[#mock_routes + 1] = {
+    pattern = "v1/reader/update%-progress$", -- API на api.author.today
+    response = function() return 200, { ["content-type"] = "application/json" },
+        '{"isSuccessful":true}' end,
+}
+mock_routes[#mock_routes + 1] = {
+    pattern = "v1/account/update%-library%-state$",
+    response = function() return 200, { ["content-type"] = "application/json" },
+        '{"isSuccessful":true}' end,
 }
 
 package.loaded["host"] = mock_host -- дальше require("host") отдаёт мок
@@ -320,6 +402,143 @@ local ok_tap = pcall(app.on_event, 30, 100, 100) -- EVT_POINTERDOWN
 check("app.on_event(EVT_POINTERDOWN) без падений", ok_tap)
 
 ------------------------------------------------------------------------
+-- 9. pb_progress: мост к базе PocketBook (explorer-3.db)
+------------------------------------------------------------------------
+
+print("-- pb_progress")
+
+local function iso(t)
+    return os.date("!%Y-%m-%dT%H:%M:%SZ", t)
+end
+
+-- токен для ensureApiToken (web_mode=false + свежий api_token): без него
+-- клиент уходит в авторизацию до POST и запрос не доходит до мок-маршрута
+Storage:write("web_mode", false)
+Storage:write("api_token", "smoke_token")
+Storage:write("api_token_expires", iso(os.time() + 86400))
+
+local PBProgress = require("pb_progress")
+local BOOK_DIR = TMP .. "/author.today"
+pb_db.folders[BOOK_DIR] = 7
+pb_db.files["7|test.fb2"] = 1001
+local book_path = BOOK_DIR .. "/test.fb2"
+local work_id = "555"
+-- 3 главы по 100 знаков: доля 0.5 -> глава 2 (50%), 0.667 -> глава 2 (100%),
+-- 0.333 -> глава 1 (100%) — по формуле textLength (как WorkProgress сервера)
+local chapters = {
+    { id = 11, textLength = 100 },
+    { id = 22, textLength = 100 },
+    { id = 33, textLength = 100 },
+}
+local function last_req(url_pattern)
+    for i = #requests_seen, 1, -1 do
+        local r = requests_seen[i]
+        if r.url:find(url_pattern, 1, true) then return r end
+    end
+    return nil
+end
+local function count_req(url_pattern)
+    local n = 0
+    for _, r in ipairs(requests_seen) do
+        if r.url:find(url_pattern, 1, true) then n = n + 1 end
+    end
+    return n
+end
+local function clear_pushed()
+    Storage:write("pb_progress_pushed", nil)
+end
+
+-- A. База свежее сервера (позиция от системной читалки/KOReader) -> на сервер
+PBProgress.resetCache()
+clear_pushed()
+pb_db.books["1001|1"] = { cpage = 150, npage = 300, completed = 0, opentime = os.time() }
+local rA = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path, lib_work = nil })
+check("pb A: устройство новее — позиция отправлена", rA and rA.pushed == true and not rA.adopted)
+local reqA = last_req("/v1/reader/update-progress")
+check("pb A: POST update-progress с главой 2 и долей 0.5",
+    reqA ~= nil and reqA.body:find('"chapterId":22', 1, true) ~= nil
+        and reqA.body:find('"workProgress":0.5', 1, true) ~= nil,
+    reqA and reqA.body)
+check("pb A: полка «Читаю»", last_req("/v1/account/update-library-state") ~= nil
+    and last_req("/v1/account/update-library-state").body:find('"state":"Reading"', 1, true) ~= nil)
+
+-- B. Без эха: та же позиция не отправляется повторно
+local n_before = count_req("/v1/reader/update-progress")
+local rB = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path, lib_work = nil })
+check("pb B: без изменений — повторной отправки нет",
+    rB and not rB.pushed and not rB.adopted
+        and count_req("/v1/reader/update-progress") == n_before)
+
+-- C. Сервер новее — серверная позиция усыновляется базой
+PBProgress.resetCache()
+clear_pushed()
+pb_db.books["1001|1"] = { cpage = 150, npage = 300, completed = 0, opentime = os.time() - 7200 }
+local server_t = os.time() + 3600
+local rC = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path,
+    lib_work = { lastReadTime = iso(server_t), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb C: сервер новее — позиция записана в базу",
+    rC and rC.adopted == true and not rC.pushed)
+local rowC = pb_db.books["1001|1"]
+check("pb C: cpage = round(2/3 * 300) = 200, opentime = серверный штамп",
+    rowC.cpage == 200 and rowC.opentime == server_t, tostring(rowC.cpage) .. "/" .. tostring(rowC.opentime))
+check("pb C: позиция помечена «уже на сервере» (без эха)",
+    math.abs((tonumber((Storage:read("pb_progress_pushed") or {})[work_id]) or 0) - 2 / 3) < 0.001)
+
+-- D. Повтор без изменений: ничего ни в базу, ни на сервер
+local n_upd, n_lib = count_req("/v1/reader/update-progress"), count_req("/v1/account/update-library-state")
+local rD = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path,
+    lib_work = { lastReadTime = iso(server_t), lastChapterId = 22, lastChapterProgress = 100 } })
+check("pb D: без эха после усыновления",
+    rD and not rD.pushed and not rD.adopted
+        and count_req("/v1/reader/update-progress") == n_upd
+        and count_req("/v1/account/update-library-state") == n_lib)
+
+-- E. cpage = 0 («позиции нет») игнорируется, в начало не прыгаем
+PBProgress.resetCache()
+clear_pushed()
+pb_db.books["1001|1"] = { cpage = 0, npage = 300, completed = 0, opentime = os.time() }
+local rE = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path, lib_work = nil })
+check("pb E: cpage=0 не отправляется", rE ~= nil and not rE.pushed and not rE.adopted)
+
+-- F. Строки в books_settings нет — серверная позиция создаёт её (INSERT, npage=1000)
+PBProgress.resetCache()
+clear_pushed()
+pb_db.books["1001|1"] = nil
+local server_t2 = os.time() + 600
+local rF = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path,
+    lib_work = { lastReadTime = iso(server_t2), lastChapterId = 11, lastChapterProgress = 100 } })
+local rowF = pb_db.books["1001|1"]
+check("pb F: INSERT новой строки, npage=1000, cpage=round(1/3*1000)=333",
+    rF and rF.adopted == true and rowF ~= nil and rowF.npage == 1000 and rowF.cpage == 333,
+    rowF and ("cpage=" .. tostring(rowF.cpage) .. " npage=" .. tostring(rowF.npage)))
+
+-- G. Книга не в библиотеке PocketBook — тихий пропуск без падений
+PBProgress.resetCache()
+clear_pushed()
+local rG = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = TMP .. "/nowhere/ghost.fb2",
+    lib_work = { lastReadTime = iso(os.time() + 600), lastChapterId = 11, lastChapterProgress = 100 } })
+check("pb G: файл вне базы — пропуск без ошибок",
+    rG ~= nil and not rG.pushed and not rG.adopted)
+
+-- H. Выключатель pb_sync_progress
+PBProgress.resetCache()
+Storage:write("pb_sync_progress", false)
+local rH = PBProgress.syncBook({ work_id = work_id, details = { chapters = chapters },
+    path = book_path, lib_work = nil })
+check("pb H: настройка отключает мост", rH == nil)
+Storage:write("pb_sync_progress", nil) -- вернуть умолчание (включено)
+
+------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))
+-- вывод идёт в пайп (CI): os.exit() терял бы ещё не сброшенный буфер —
+-- хвост отчёта пропадал вместе с FAIL-строками
+io.stdout:flush()
 os.exit(failed == 0 and 0 or 1)

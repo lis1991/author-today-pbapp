@@ -25,9 +25,38 @@ require("koshim.init").install()
 local UIM = require("koshim.uimanager")
 local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
+local PBProgress = require("pb_progress")
 
 -- main.lua плагина: та же строка-в-строку, что в KOReader-плагине
 local AuthorToday = require("main")
+
+--[[
+Двусторонний мост прогресса чтения с системной базой PocketBook
+(explorer-3.db, books_settings): после движка плагина (сервер ↔ sidecar,
+в автономном приложении эта лег мертва) каждая книга проходит через
+PBProgress.syncBook — читает позицию, которую написали системная читалка
+и/или KOReader (pocketbooktools), отправляет её на сервер, и наоборот
+записывает серверную позицию в базу. Правила арбитража — см. pb_progress.lua
+и SYNC_SPEC.md. Обёртка на ЭКЗЕМПЛЯРЕ (не на классе): main.lua остаётся
+байт-в-байт копией плагина.
+]]
+local function install_progress_bridge(plugin)
+    local orig_sync = plugin.syncReadingStatus
+    plugin.syncReadingStatus = function(self, work_id, details, path, current_state, prev_entry, lib_work)
+        local result = orig_sync(self, work_id, details, path, current_state, prev_entry, lib_work)
+        local ok, err = pcall(PBProgress.syncBook, {
+            work_id = work_id,
+            details = details,
+            path = path,
+            lib_work = lib_work,
+        })
+        if not ok then
+            -- ошибки моста не роняют синхронизацию: книга уже скачана
+            host.log("pb_progress: syncBook failed:", tostring(err))
+        end
+        return result
+    end
+end
 
 local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 
@@ -126,6 +155,7 @@ function app.on_event(evtype, par1, par2)
         })
         try_import_cookies()
         plugin = AuthorToday:new()
+        install_progress_bridge(plugin)
         plugin:init()
         draw_home()
     elseif evtype == 23 then      -- EVT_SHOW

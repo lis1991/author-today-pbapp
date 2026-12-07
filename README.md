@@ -59,14 +59,55 @@ HideHourglass`, `NetConnect/NetDisconnect/QueryNetwork` — и подмноже�
 через `GetTouchInfoI()` — v1 работает по одиночным тапам (`par1/par2` = x/y),
 расширение при необходимости делается по образцу `koreader-base/ffi/input_pocketbook.lua`.
 
+## Синхронизация прогресса чтения (explorer-3.db)
+
+С патча pb-progress приложение двусторонне синхронизирует позицию чтения
+скачанных книг с системной базой PocketBook
+`/mnt/ext1/system/explorer-3/explorer-3.db` (таблица `books_settings`) —
+той же, куда пишет системная читалка и KOReader через плагин
+pocketbooktools. Контракт обмена — SYNC_SPEC.md: позиция переносится как
+ДОЛЯ книги `cpage/npage` (пагинации рендеров не совпадают), штамп свежести —
+`opentime`.
+
+Цикл:
+
+```
+сервер AT ──► приложение (syncBook) ──► books_settings ──► системная читалка / KOReader
+системная читалка / KOReader ──► books_settings ──► приложение (syncBook) ──► сервер AT
+```
+
+- **Устройство новее сервера** — позиция из базы уходит на сервер
+  (POST `/v1/reader/update-progress`, глава/проценты — через
+  `ATUtils.chapterForProgress`, та же формула textLength, что у WorkProgress
+  на сервере); полка «Читаю»/«Прочитано» — по тем же правилам, что в
+  `syncReadingStatus` плагина (полка не откатывается, «Прочитано» — только
+  завершённым книгам).
+- **Сервер новее устройства** — серверная позиция записывается в базу
+  (UPDATE + INSERT, не REPLACE), `opentime` = серверный штамп: системная
+  читалка откроет книгу с места сервера.
+- Арбитраж — «самый свежий» (допуск ±60 с, дельта ≥ 0.5%, как в плагине);
+  эхо-циклы исключены. `cpage = 0` («позиции нет») не принимается и не пишется.
+- Выключатель — настройка `pb_sync_progress` (по умолчанию включено).
+
+Технически: `host/pbdb.c` — биндинг SQLite3 для LuaJIT (`host.db_open/
+db_query/db_exec/db_close/current_profile`, параметры биндятся, busy_timeout
+2000 мс); SQLite 3.50.4 (амальгамация, PUBLIC DOMAIN) линкуется статически.
+Lua-слой — `lua/pb_progress.lua`; вызывается обёрткой `syncReadingStatus`
+в `app.lua` (main.lua плагина остаётся байт-в-байт копией).
+
+Ограничения: если книга открыта в читалке в момент синка AT, читалка
+перезапишет нашу запись при закрытии — синк до открытия или после закрытия;
+доля страниц ≈ доля текста приближённо (±1–2 страницы).
+
 ## Что проверено (без устройства и SDK)
 
 | Проверка | Результат |
 |---|---|
 | Родной тест-сьют плагина (`tests/run_tests.lua` репозитория плагина) на LuaJIT 2.1 | **401 passed, 0 failed** |
-| Модули в `lua/` байт-в-байт с плагином (sha256) | 8/8 SAME |
-| Smoke-тест проекта: шимы, контракт `ssl.https` (1, status, headers), cookies, ручные 301/302, файловые настройки, импорт cookie-jar, веб-библиотека по фикстурам, расшифровка главы == эталону, сборка FB2, запись файла, `app.lua` EVT_INIT/EVT_SHOW/тап | **27 passed, 0 failed** (`luajit tests/smoke_test.lua`) |
-| `gcc -fsyntax-only -Wall` C-хоста (стаб inkview + настоящие заголовки LuaJIT 2.1 и curl 8.14) | 0 ошибок, 0 предупреждений |
+| Модули в `lua/` байт-в-байт с плагином (sha256) | 8/8 SAME (pb_progress.lua — новый, отдельный) |
+| Smoke-тест проекта: шимы, контракт `ssl.https` (1, status, headers), cookies, ручные 301/302, файловые настройки, импорт cookie-jar, веб-библиотека по фикстурам, расшифровка главы == эталону, сборка FB2, запись файла, `app.lua` EVT_INIT/EVT_SHOW/тап, **мост pb_progress (арбитраж/эхо/INSERT/cpage=0/выключатель)** | **39 passed, 0 failed** (`luajit tests/smoke_test.lua`) |
+| E2E-моста на настоящем SQLite: `host/pbdb.c` + sqlite3.c + LuaJIT 2.1 против fabricated `explorer-3.db` (INSERT/UPDATE, int64 bookid round-trip, межсоединенная видимость, устойчивость к инъекции) | 10 passed, 0 failed |
+| `gcc -fsyntax-only -Wall` C-хоста (стаб inkview + настоящие заголовки LuaJIT 2.1, curl 8.14 и SQLite) | 0 ошибок, 0 предупреждений |
 
 Не проверено на этой стадии (по-честному): кросс-компиляция и запуск на
 устройстве — это следующий этап (см. «Сборка»).
@@ -85,6 +126,9 @@ make desktop-check LUAJIT_INC=/путь/к/luajit-2.1/src CURL_INC=/путь/к/
 
 # 2. LuaJIT 2.1 для ARM (мягкий флоат ABI прошивки PocketBook)
 make luajit PBSDK=/путь/к/SDK-B288
+
+# 2b. SQLite-амальгамация для pbdb.c (PUBLIC DOMAIN, один sqlite3.c)
+make sqlite
 
 # 3. хост
 PBSDK=/путь/к/SDK-B288 make pb CURL_DIR=/путь/к/pocketbook-curl

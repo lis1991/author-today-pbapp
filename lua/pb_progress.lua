@@ -1,0 +1,340 @@
+--[[
+pb_progress.lua — мост между приложением AT и системной базой PocketBook
+/mnt/ext1/system/explorer-3/explorer-3.db (таблица books_settings).
+
+Зачем: позицию чтения скачанной FB2 пишет в books_settings системная
+читалка PocketBook (нативно) и KOReader через плагин pocketbooktools.
+Приложение читает позицию из базы (устройство → сервер, POST
+/v1/reader/update-progress) и пишет туда серверную (сервер → устройство):
+после синхронизации системная читалка продолжает с места сервера.
+Контракт обмена — SYNC_SPEC.md: позиция между рендерами переносится как
+ДОЛЯ книги cpage/npage (пагинации не совпадают, абсолютные страницы — нет),
+штамп свежести — opentime (unix-секунды).
+
+Арбитраж — «самый свежий», те же правила, что у syncReadingStatus main.lua
+(сервер ↔ sidecar): допуск ±60 сек на расхождение часов, изменённость —
+дельта ≥ 0.5% (0.005), полка двигается только вперёд, «Прочитано» — только
+завершённым книгам (правило онгоинга). Sidecar-лег KOReader в автономном
+приложении мертва (нет DocSettings), поэтому база здесь — единственный
+«локальный» участник синхронизации статуса чтения.
+
+Вызов: app.lua оборачивает AuthorToday.syncReadingStatus — для каждой
+скачанной книги, уже проверенной движком плагина, вызывается syncBook.
+
+Ограничения (см. README «Синхронизация прогресса»):
+  - если книга открыта в системной читалке прямо сейчас, читалка перезапишет
+    нашу запись при закрытии (синк AT во время чтения — гонка, как и в
+    pocketbooktools);
+  - доля страниц ≈ доля текста только приближённо (±1-2 страницы);
+  - cpage = 0 («позиции нет») не принимается и не записывается.
+]]
+
+local host = require("host")
+local Client = require("AuthorTodayClient")
+local Storage = require("AuthorTodayStorage")
+local ATUtils = require("ATUtils")
+
+local PB = {}
+
+-- Путь системной базы. PB.db_path — тест/debug-хук: подмена пути до первого
+-- вызова (на устройстве всегда умолчание).
+local DB_PATH = "/mnt/ext1/system/explorer-3/explorer-3.db"
+PB.db_path = nil
+local BUSY_TIMEOUT_MS = 2000
+local NEWER_TOLERANCE = 60    -- сек, расхождение часов (как в main.lua)
+local CHANGED_DELTA = 0.005   -- 0.5%: «с позиции не читали» (как в main.lua)
+local FINISHED_FRACTION = 0.98 -- «дочитана» для completed/полки (как в main.lua)
+local DEFAULT_NPAGE = 1000     -- npage для INSERT: строку ещё никто не писал
+
+-- ------------------------------------------------------------------
+-- Соединение: одно на жизнь приложения, ошибки не фатальны
+-- ------------------------------------------------------------------
+
+local db_handle = nil
+local db_error = nil
+
+function PB.available()
+    -- host.db_open есть в C-хосте (pbdb.c); в тестах/на ПК — мок
+    if type(host.db_open) ~= "function" then return false end
+    -- база создаётся прошивкой; её отсутствие = нет системной библиотеки
+    if type(host.fs_mode) == "function"
+        and host.fs_mode(PB.db_path or DB_PATH) ~= "file" then
+        return false
+    end
+    return true
+end
+
+function PB._conn()
+    if db_error then return nil, db_error end
+    if db_handle then return db_handle end
+    if not PB.available() then
+        db_error = "host.db недоступен"
+        return nil, db_error
+    end
+    local conn, err = host.db_open(PB.db_path or DB_PATH, BUSY_TIMEOUT_MS)
+    if not conn then
+        db_error = tostring(err or "db_open failed")
+        host.log("pb_progress: база не открылась:", db_error)
+        return nil, db_error
+    end
+    db_handle = conn
+    return db_handle
+end
+
+-- ------------------------------------------------------------------
+-- Путь файла -> (папка, имя) тем же алгоритмом, что у pocketbooktools
+-- (_getFolderFile): папка = каталог файла БЕЗ хвостового слэша — именно
+-- в таком виде каталог лежит в folders.name.
+-- ------------------------------------------------------------------
+
+local function folderFile(path)
+    if type(path) ~= "string" or path == "" then return nil, nil end
+    local dir, file = path:match("^(.*/)([^/]+)$")
+    if not dir or file == "" then return nil, nil end
+    return dir:sub(1, -2), file
+end
+
+-- bookid кешируем на файл: в цикле синхронизации книга встречается один раз,
+-- но repeat-сценарии (тесты/повтор) не должны спамить базу
+local bookid_cache = {}
+
+local function bookId(conn, path)
+    if bookid_cache[path] ~= nil then return bookid_cache[path] end
+    local folder, file = folderFile(path)
+    if not folder or folder == "" or not file or file == "" then
+        bookid_cache[path] = false
+        return nil
+    end
+    local rows = host.db_query(conn,
+        "SELECT f.book_id FROM files f JOIN folders d ON d.id = f.folder_id"
+        .. " WHERE d.name = ? AND f.filename = ? LIMIT 1", folder, file)
+    local id = rows and rows[1] and tonumber(rows[1][1]) or nil
+    bookid_cache[path] = id or false
+    return id
+end
+
+-- profileid: имя профиля через inkview GetCurrentProfile (dlsym в pbdb.c),
+-- на прошивке без профилей/символа — профиль 1 (как в pocketbooktools)
+local function profileId(conn)
+    if type(host.current_profile) ~= "function" then return 1 end
+    local name = host.current_profile()
+    if not name or name == "" then return 1 end
+    local rows = host.db_query(conn, "SELECT id FROM profiles WHERE name = ? LIMIT 1", name)
+    return (rows and rows[1] and tonumber(rows[1][1])) or 1
+end
+
+-- ------------------------------------------------------------------
+-- Чтение и запись прогресса (контракт SYNC_SPEC.md)
+-- ------------------------------------------------------------------
+
+--[[
+Позиция файла в books_settings. Возвращает
+  { fraction = 0..1, time = opentime, npage = n, completed = 0|1 }
+или nil: файла нет в библиотеке, строки нет, cpage = 0 («позиции нет» —
+прыгать в начало нельзя) или npage <= 0 (мусорная строка).
+]]
+function PB.readProgress(conn, path)
+    local bookid = bookId(conn, path)
+    if not bookid then return nil end
+    local rows = host.db_query(conn,
+        "SELECT cpage, npage, completed, opentime FROM books_settings"
+        .. " WHERE bookid = ? AND profileid = ? LIMIT 1", bookid, profileId(conn))
+    if not rows or not rows[1] then return nil end
+    local cpage = tonumber(rows[1][1]) or 0
+    local npage = tonumber(rows[1][2]) or 0
+    local completed = tonumber(rows[1][3]) or 0
+    local opentime = tonumber(rows[1][4]) or 0
+    if npage <= 0 or cpage <= 0 then return nil end
+    return {
+        fraction = math.min(cpage / npage, 1),
+        time = opentime,
+        npage = npage,
+        completed = completed,
+    }
+end
+
+--[[
+Записать позицию (доля 0..1) в books_settings. npage существующей строки
+НЕ переписывается (сохраняем пагинацию чужого рендера, меняем только
+cpage/opentime/completed); если строки нет (SELECT не нашёл) — INSERT
+с DEFAULT_NPAGE. opentime — штамп источника позиции (серверное время при
+усыновлении), не «сейчас»: по нему арбитрируют все три писателя базы.
+Возвращает true | nil, errmsg.
+]]
+function PB.writeProgress(conn, path, fraction, opentime)
+    fraction = tonumber(fraction)
+    if not fraction or fraction < 0 or fraction > 1 then return nil, "bad fraction" end
+    opentime = tonumber(opentime) or os.time()
+
+    local bookid = bookId(conn, path)
+    if not bookid then return nil, "книга не найдена в базе PocketBook" end
+    local pid = profileId(conn)
+
+    local existing = host.db_query(conn,
+        "SELECT npage FROM books_settings WHERE bookid = ? AND profileid = ? LIMIT 1",
+        bookid, pid)
+    local npage = (existing and existing[1] and tonumber(existing[1][1])) or 0
+    if npage <= 0 then npage = DEFAULT_NPAGE end
+
+    local cpage = math.floor(fraction * npage + 0.5)
+    if fraction > 0 and cpage == 0 then cpage = 1 end
+    if cpage > npage then cpage = npage end
+    local completed = fraction >= FINISHED_FRACTION and 1 or 0
+
+    if existing and existing[1] then
+        local changes = host.db_exec(conn,
+            "UPDATE books_settings SET cpage = ?, completed = ?, opentime = ?"
+            .. " WHERE bookid = ? AND profileid = ?",
+            cpage, completed, opentime, bookid, pid)
+        if not changes then return nil, "UPDATE books_settings failed" end
+        return true
+    end
+
+    local changes = host.db_exec(conn,
+        "INSERT INTO books_settings (bookid, profileid, cpage, npage, completed, opentime)"
+        .. " VALUES (?, ?, ?, ?, ?, ?)",
+        bookid, pid, cpage, npage, completed, opentime)
+    if not changes then return nil, "INSERT books_settings failed" end
+    return true
+end
+
+function PB.resetCache()
+    bookid_cache = {}
+    db_error = nil
+end
+
+-- ------------------------------------------------------------------
+-- Двусторонняя синхронизация одной книги (сервер ↔ books_settings)
+-- ------------------------------------------------------------------
+
+--[[
+Двусторонний мост для одной скачанной книги. Вызывается из обёртки
+syncReadingStatus в app.lua — ПОСЛЕ движка плагина (он обрабатывает
+сервер ↔ sidecar, в автономном приложении эта лег мертва, но ничего
+не ломает). ctx:
+  { work_id, details, path, lib_work,
+    client?, storage? } — подмена клиента/хранилища для тестов.
+
+Возвращает запись для журнала { pushed = bool, adopted = bool } или nil.
+]]
+function PB.syncBook(ctx)
+    ctx = ctx or {}
+    local client = ctx.client or Client
+    local storage = ctx.storage or Storage
+    local work_id = ctx.work_id
+    local details = ctx.details or {}
+    local path = ctx.path
+    local lib_work = ctx.lib_work or {}
+
+    if not work_id or type(path) ~= "string" or path == "" then return nil end
+    if not storage:read("pb_sync_progress", true) then return nil end
+    local conn = PB._conn()
+    if not conn then return nil end
+
+    local chapters = details.chapters
+    local server_read_time = lib_work.lastReadTime
+        and ATUtils.parseIsoDate(lib_work.lastReadTime) or nil
+    -- доля книги по серверной позиции: та же формула textLength, что и у
+    -- WorkProgress на сервере (ATUtils.progressForChapter)
+    local server_fraction = (lib_work.lastChapterId ~= nil and chapters)
+        and ATUtils.progressForChapter(chapters, lib_work.lastChapterId,
+            lib_work.lastChapterProgress) or nil
+
+    -- «уже отправлено» — свои счётчики (у движка плагина свои, sidecar-ные).
+    -- Штамп отправки не нужен для арбитража: у записи базы всегда есть
+    -- opentime, а от повторной отправки неизменившейся позиции защищает
+    -- дельта CHANGED_DELTA. Храним отдельным ключом настроек, а не в
+    -- манифесте книги: мост обязан работать и для книг, которых в манифесте
+    -- нет (setWorkSetting молча игнорирует их).
+    local pushed_store = storage:read("pb_progress_pushed") or {}
+    local pushed_percent = tonumber(pushed_store[tostring(work_id)])
+    local result = { pushed = false, adopted = false }
+    local new_pushed = nil
+
+    local db = PB.readProgress(conn, path)
+
+    -- ------------------------------------------------------------------
+    -- 1. Устройство прочитало свежее сервера → позицию базы на сервер.
+    --    Источник записи в базе: системная читалка и/или KOReader
+    --    (pocketbooktools) — оба пишут opentime = момент чтения.
+    -- ------------------------------------------------------------------
+    if db and db.fraction > 0 then
+        local device_newer
+        if server_read_time then
+            device_newer = db.time + NEWER_TOLERANCE >= server_read_time
+        else
+            device_newer = true -- серверной позиции не знаем вовсе
+        end
+        local changed = pushed_percent == nil
+            or math.abs(db.fraction - pushed_percent) >= CHANGED_DELTA
+        if device_newer and changed then
+            -- БЕЗ «and ... or»: idiom обрезал бы второй результат
+            -- (проценты внутри главы)
+            local index, chapter_percent
+            if chapters then
+                index, chapter_percent = ATUtils.chapterForProgress(chapters, db.fraction)
+            end
+            if index then
+                local chapter = chapters[index]
+                client:updateProgress(work_id, chapter.id, db.fraction, chapter_percent or 0)
+                result.pushed = true
+                new_pushed = { percent = db.fraction, at = os.time() }
+                -- Полка — те же правила, что в syncReadingStatus: «Прочитано»
+                -- только завершённым книгам (правило онгоинга), полка не
+                -- откатывается.
+                local is_finished = details.isFinished
+                if is_finished == nil then is_finished = lib_work.isFinished end
+                local current_state = lib_work.inLibraryState
+                if db.fraction >= FINISHED_FRACTION and is_finished == true then
+                    if current_state ~= "Finished" then
+                        client:setLibraryState({ work_id }, "Finished")
+                    end
+                elseif current_state ~= "Reading" and current_state ~= "Finished" then
+                    client:setLibraryState({ work_id }, "Reading")
+                end
+            end
+        end
+    end
+
+    -- ------------------------------------------------------------------
+    -- 2. Сервер прочитан свежее устройства → позицию сервера в базу.
+    --    opentime = серверный штамп: по нему читалки и следующий прогон
+    --    видят, когда позиция стала актуальной.
+    -- ------------------------------------------------------------------
+    if server_fraction and server_read_time then
+        local device_newer = db and db.time and (db.time + NEWER_TOLERANCE >= server_read_time)
+        if not device_newer then
+            local same = db and math.abs(server_fraction - db.fraction) < CHANGED_DELTA
+            if not same then
+                local ok, err = PB.writeProgress(conn, path, server_fraction, server_read_time)
+                if ok then
+                    result.adopted = true
+                    -- сервер уже знает эту позицию: помечаем «отправленной»,
+                    -- чтобы направление 1 не отправило её обратно на сервер
+                    new_pushed = { percent = server_fraction, at = server_read_time }
+                else
+                    host.log("pb_progress: запись позиции не удалась:",
+                        tostring(err), path)
+                end
+            end
+        end
+    end
+
+    if new_pushed then
+        pushed_store[tostring(work_id)] = new_pushed.percent
+        storage:write("pb_progress_pushed", pushed_store)
+    end
+    if result.pushed or result.adopted then
+        local parts = { "pb_progress:", tostring(work_id) }
+        if result.pushed then
+            parts[#parts + 1] = string.format("pushed %.3f", (db and db.fraction) or 0)
+        end
+        if result.adopted then
+            parts[#parts + 1] = string.format("adopted %.3f", server_fraction or 0)
+        end
+        host.log(unpack(parts))
+    end
+    return result
+end
+
+return PB

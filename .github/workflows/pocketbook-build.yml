@@ -318,6 +318,17 @@ jobs:
           git checkout -q FETCH_HEAD
           ls "${INKVIEW_VER}/inkview.h" "${INKVIEW_VER}/libinkview.so"
 
+      - name: Fetch SQLite amalgamation (для pbdb.c — системная база PocketBook)
+        run: |
+          set -e
+          # Версия запинена: SQLite PUBLIC DOMAIN, один файл sqlite3.c —
+          # компилируется в бинарь (статически, как curl/LuaJIT).
+          SQLITE_URL="https://sqlite.org/2025/sqlite-amalgamation-3500400.zip"
+          curl -fsSL --retry 3 -o sqlite.zip "$SQLITE_URL"
+          unzip -q sqlite.zip
+          mv sqlite-amalgamation-3500400 sqlite
+          test -f sqlite/sqlite3.c && test -f sqlite/sqlite3.h
+
       - name: Build zlib + mbedTLS + curl (ARM, static)
         # Страховка от зависших сетевых операций: шаг обязан уложиться
         # (штатно ~5-10 мин), иначе падение с внятным таймаутом.
@@ -406,12 +417,16 @@ jobs:
             -I luajit/src \
             -I inkview/${INKVIEW_VER} \
             -I 3rdparty/include \
+            -I sqlite \
             -DAT_APP_DIR=\"/mnt/ext1/applications/${APP}\" \
             -DAT_DEFAULT_DATA_DIR=\"/mnt/ext1/${APP}\""
           mkdir -p build
           for f in host/*.c; do
             "$CC" $CFLAGS_ALL -c "$f" -o "build/$(basename "${f%.c}").o"
           done
+          # SQLite-амальгамация — отдельный .o: тяжёлый файл (-O2 ~30 сек),
+          # линкуется статически как остальные библиотеки.
+          "$CC" $CFLAGS_ALL -c sqlite/sqlite3.c -o build/sqlite3.o
           # Линкуемся со статическими LuaJIT, curl, mbedTLS, zlib и стабом
           # libinkview.so: в бинаре останется DT_NEEDED libinkview.so — его
           # даст прошивка. Статические библиотеки ДО бинарей зависимостей.
