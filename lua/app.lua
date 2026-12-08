@@ -73,12 +73,12 @@ local home_rows = nil
 -- Домашний экран приложения (вне меню плагина — точка входа в него)
 local function draw_home()
     ui.clear()
-    ui.header("Author.Today Sync", "плагин KOReader, нативно")
+    ui.header("Author.Today Sync", "плагин Author.Today, нативно")
     home_rows = ui.list({
         { text = "Открыть Author.Today", highlight = true },
         { text = "Выход" },
     }, ui.HEADER_H + 8, ui.H() - ui.FOOTER_H)
-    ui.footer_bar(nil, "меню то же, что в KOReader")
+    ui.footer_bar(nil, "меню как в оригинальном плагине")
     Refresh.after_paint()
 end
 UIM.paint_home = draw_home

@@ -3115,7 +3115,7 @@ function AuthorToday:buildSettingsItems()
             end,
         },
         {
-            text = T(_("Автосинк при старте KOReader: %1"), Storage:read("autosync") and _("вкл") or _("выкл")),
+            text = T(_("Автосинк при старте приложения: %1"), Storage:read("autosync") and _("вкл") or _("выкл")),
             callback = function()
                 Storage:write("autosync", not Storage:read("autosync"))
                 self:refreshMenu()
