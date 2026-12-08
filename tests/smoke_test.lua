@@ -72,6 +72,31 @@ local enc_fixture = plug("chapter_encrypted.json")
 local READER_SECRET = "7c6901af934b3d2a6bf48e33b11d5e31"
 
 local mock_routes = {
+    { pattern = "merchant/pay%-setting",
+      response = function()
+          return 200, {},
+              '{"status":"Success","data":{"balance":150.5,"saveCard":true,' ..
+              '"payMethods":[{"id":"Balance","isEnabled":true},' ..
+              '{"id":"CreditCard","isEnabled":true},{"id":"Unitpay","isEnabled":false}]}}'
+      end },
+    { pattern = "merchant/saved%-cards",
+      response = function()
+          return 200, {},
+              '{"status":"Success","data":[{"id":42,"cardType":"Visa",' ..
+              '"first6":"411111","last4":"1234","expiryMonth":7,"expiryYear":2027}]}'
+      end },
+    { pattern = "merchant/create%-order",
+      response = function(url, method, headers)
+          -- шим передаёт заголовки строками "Key: value" — ищем Bearer перебором
+          local has_bearer = false
+          for _, h in pairs(headers or {}) do
+              if tostring(h):find("Bearer ", 1, true) ~= nil then has_bearer = true end
+          end
+          requests_seen[#requests_seen + 1] = {
+              url = url, method = method, has_bearer = has_bearer,
+          }
+          return 200, {}, '{"status":"Success","data":{"orderId":501}}'
+      end },
     { pattern = "^.+//author%.today/$",
       response = function()
           return 200, { ["set-cookie"] = "LoginCookie=smoke_cookie_value; Path=/; HttpOnly" },
@@ -774,6 +799,75 @@ check("main: скачанная книга — название/автор/со�
         and type(dl_row.callback) == "function",
     tostring(dl_row.info))
 Storage:removeWork(777)
+
+-- h) платные книги: качаются только доступные главы (по требованию
+-- пользователя) — бесплатные первые N; закрытые из манифеста не дёргаются
+local paid_chapters = { { id = 1 }, { id = 2 }, { id = 3 }, { id = 4 } }
+local only_free = plugin25:chaptersForSync(
+    { price = 179, isPurchased = false, freeChapterCount = 2 }, paid_chapters, nil)
+check("sync: платная некупленная — только первые бесплатные главы",
+    #only_free == 2 and only_free[1].id == 1 and only_free[2].id == 2)
+check("sync: купленная книга — все главы",
+    #plugin25:chaptersForSync(
+        { price = 179, isPurchased = true, freeChapterCount = 2 }, paid_chapters, nil) == 4)
+check("sync: бесплатная книга — все главы",
+    #plugin25:chaptersForSync({ price = 0 }, paid_chapters, nil) == 4)
+local with_locked = plugin25:chaptersForSync(
+    { price = 179, isPurchased = false, freeChapterCount = 4 }, paid_chapters,
+    { locked_chapters = { ["2"] = "закрыта" } })
+check("sync: закрытые главы из манифеста не запрашиваются снова",
+    #with_locked == 3 and with_locked[1].id == 1 and with_locked[2].id == 3)
+
+-- i) покупка сохранённым на сервере способом: настройки, карты, заказ
+Storage:write("api_token", "smoke_pay_token")
+Storage:write("api_token_expires", "")
+local pay25 = Client:getPaySettings()
+check("pay: настройки оплаты — баланс, сохранённые карты, способы",
+    pay25.ok and pay25.balance == 150.5 and pay25.save_card == true
+        and #pay25.pay_methods == 2 and pay25.pay_methods[1] == "Balance",
+    tostring(pay25.error))
+local cards25 = Client:getSavedCards("CreditCard")
+check("pay: сохранённая карта — маска и срок",
+    cards25.ok and #cards25.cards == 1
+        and tostring(cards25.cards[1].label):find("1234", 1, true) ~= nil
+        and tostring(cards25.cards[1].label):find("07/27", 1, true) ~= nil,
+    tostring(cards25.cards and cards25.cards[1] and cards25.cards[1].label))
+local order25 = Client:createOrder(999, 179, "Balance", nil)
+check("pay: заказ — успех без подтверждения, Bearer в заголовке",
+    order25.ok and order25.needs_confirmation == false and order25.order_id == 501
+        and #requests_seen > 0
+        and requests_seen[#requests_seen].has_bearer == true
+        and requests_seen[#requests_seen].method == "POST",
+    tostring(order25.ok) .. "/" .. tostring(order25.needs_confirmation) .. "/"
+        .. tostring(order25.order_id) .. "/" .. tostring(#requests_seen) .. "/"
+        .. tostring(requests_seen[#requests_seen]
+            and requests_seen[#requests_seen].method) .. "/"
+        .. tostring(requests_seen[#requests_seen]
+            and requests_seen[#requests_seen].has_bearer))
+local method_items = plugin25:buildBuyMethodItems("999", "Книга", 179, pay25)
+check("pay: экран способов — цена, баланс, подписи известных id",
+    #method_items == 4
+        and tostring(method_items[1].text):find("179", 1, true) ~= nil
+        and tostring(method_items[2].text):find("150.5", 1, true) ~= nil
+        and tostring(method_items[3].text):find("с баланса", 1, true) ~= nil,
+    tostring(method_items[3] and method_items[3].text))
+
+-- j) скачанный платный фрагмент помечается значком ₽ (не длинной фразой)
+Storage:saveWork({ id = 888, title = "Платный фрагмент", author = "Автор",
+    path = "/tmp/y.fb2", is_paid = true, price = 179, in_library_state = "Reading" })
+local frag25 = plugin25:buildDownloadedItems()
+local frag_row = frag25[#frag25]
+check("main: скачанный фрагмент — значок ₽ в начале строки состояний",
+    frag_row.info ~= nil and tostring(frag_row.info):find("₽", 1, true) == 1
+        and tostring(frag_row.info):find("читаю", 1, true) ~= nil,
+    tostring(frag_row.info))
+local lib_row25 = plugin25:buildLibraryBookRow(
+    { id = 888, title = "Платный фрагмент", authorFIO = "Автор" }, {})
+check("main: библиотека — фрагмент помечен ₽ после «скачана»",
+    lib_row25.info ~= nil
+        and tostring(lib_row25.info):find("скачана • ₽", 1, true) ~= nil,
+    tostring(lib_row25.info))
+Storage:removeWork(888)
 
 ------------------------------------------------------------------------
 

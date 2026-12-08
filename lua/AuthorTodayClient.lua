@@ -837,6 +837,123 @@ function AuthorTodayClient:getWorkDetails(work_id)
 end
 
 -- ------------------------------------------------------------------
+-- Покупка книги (web API v2 — те же запросы, что кнопка «Купить» на сайте)
+-- ------------------------------------------------------------------
+
+--[[
+Настройки оплаты: баланс аккаунта и включённые сервером способы.
+Сайт шлёт GET /api/v2/merchant/pay-setting?saveCard=true&balance=true&mode=work
+с Bearer-токеном; ответ — конверт {status:"Success", data:{balance, saveCard,
+payMethods:[{id, isEnabled, …]}}}. Именно здесь берётся «сохранённый на
+сервере метод оплаты»: баланс и признак сохранённых карт (saveCard).
+]]
+function AuthorTodayClient:getPaySettings()
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:getJSON(
+        self.WEB .. "/api/v2/merchant/pay-setting?saveCard=true&balance=true&mode=work",
+        self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить настройки оплаты" }
+    end
+    local envelope = type(result.data) == "table" and result.data or {}
+    if envelope.status ~= "Success" or type(envelope.data) ~= "table" then
+        return { ok = false, error = envelope.message or "Настройки оплаты недоступны" }
+    end
+    local pay = envelope.data
+    local methods = {}
+    if type(pay.payMethods) == "table" then
+        for _, method in ipairs(pay.payMethods) do
+            if method.isEnabled and method.id then methods[#methods + 1] = method.id end
+        end
+    end
+    return {
+        ok = true,
+        balance = tonumber(pay.balance),
+        save_card = pay.saveCard == true,
+        pay_methods = methods,
+    }
+end
+
+--[[
+Сохранённые карты способа оплаты: GET /api/v2/merchant/saved-cards?payMethod={id}.
+Ответ — список {id, cardType, first6, last4, expiryMonth, expiryYear};
+возвращаем {id, label} с меткой вида «карта •••• 1234 (до 07/27)».
+]]
+function AuthorTodayClient:getSavedCards(pay_method)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:getJSON(
+        self.WEB .. "/api/v2/merchant/saved-cards?payMethod=" .. tostring(pay_method),
+        self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить сохранённые карты" }
+    end
+    local envelope = type(result.data) == "table" and result.data or {}
+    local list = envelope.status == "Success" and type(envelope.data) == "table" and envelope.data or nil
+    local cards = {}
+    if list then
+        for _, card in ipairs(list) do
+            if card.id ~= nil then
+                local label = card.last4
+                    and ("карта •••• " .. tostring(card.last4))
+                    or ("карта " .. tostring(card.cardType or card.id))
+                local month = tonumber(card.expiryMonth)
+                local year = tonumber(card.expiryYear)
+                if month and year then
+                    label = label .. string.format(" (до %02d/%02d)", month, year % 100)
+                end
+                cards[#cards + 1] = { id = card.id, label = label }
+            end
+        end
+    end
+    return { ok = true, cards = cards }
+end
+
+--[[
+Оформление покупки: POST /api/v2/merchant/create-order — payload сайта
+{itemId, payMethod, savePaymentMethod, mode:"work", price, savedCardId?}.
+Ответ {status, data:{orderId, url?, method?}}: есть url — платёж требует
+подтверждения у платёжной системы (внешний браузер); url нет — покупка
+завершена сервером сохранённым способом (баланс / сохранённая карта).
+]]
+function AuthorTodayClient:createOrder(work_id, price, pay_method, saved_card_id)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local order = {
+        itemId = tonumber(work_id) or work_id,
+        payMethod = pay_method,
+        savePaymentMethod = false, -- новые карты не сохраняем без явного спроса
+        mode = "work",
+        price = tonumber(price),
+    }
+    if saved_card_id ~= nil then order.savedCardId = saved_card_id end
+    local result, body = self:_fetchBody({
+        url = self.WEB .. "/api/v2/merchant/create-order",
+        method = "POST",
+        headers = self:apiHeaders(),
+        body = ATUtils.json.encode(order),
+    })
+    if not result.ok then
+        return { ok = false, status = result.status,
+            error = "Оплата не выполнена (HTTP " .. tostring(result.status) .. ")" }
+    end
+    local decoded = ATUtils.json.decode(body or "")
+    local envelope = type(decoded) == "table" and decoded or {}
+    if envelope.status ~= "Success" then
+        return { ok = false, error = envelope.message or "Оплата не выполнена" }
+    end
+    local data = type(envelope.data) == "table" and envelope.data or {}
+    return {
+        ok = true,
+        order_id = data.orderId,
+        needs_confirmation = data.url ~= nil,
+        url = data.url,
+        method = data.method,
+    }
+end
+
+-- ------------------------------------------------------------------
 -- Изображения (обложка и картинки в главах)
 -- ------------------------------------------------------------------
 

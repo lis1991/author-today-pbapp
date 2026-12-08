@@ -300,6 +300,8 @@ local function enrichWork(work)
             view.isFinished = manifest.is_finished
         end
         view.lastUpdateTime = view.lastUpdateTime or manifest.last_update_time
+        if manifest.is_paid ~= nil then view.is_paid = manifest.is_paid end
+        if manifest.price ~= nil then view.price = manifest.price end
         if manifest.tags and #manifest.tags > 0 then
             view.tags = manifest.tags
         end
@@ -764,7 +766,7 @@ end
 -- Синхронизирует список книг (таблицы с полями id, title, …).
 -- Вызывать внутри Trapper:wrap. Возвращает статистику и список ошибок.
 function AuthorToday:syncWorksList(works)
-    local stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0 }
+    local stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0, locked = 0 }
     local failed_titles = {}
     local total = #works
     for index, lib_work in ipairs(works) do
@@ -792,6 +794,9 @@ function AuthorToday:buildSyncSummary(stats, failed_titles)
         if stats.updated > 0 then lines[#lines + 1] = T(_("обновлено книг: %1"), stats.updated) end
         if stats.unchanged > 0 then lines[#lines + 1] = T(_("без изменений: %1"), stats.unchanged) end
         if stats.failed > 0 then lines[#lines + 1] = T(_("ошибок: %1"), stats.failed) end
+        if stats.locked and stats.locked > 0 then
+            lines[#lines + 1] = T(_("закрытых глав пропущено: %1 (ознакомительный фрагмент)"), stats.locked)
+        end
         summary = _("Author.Today синхронизация завершена: ") .. table.concat(lines, ", ")
         if failed_titles and #failed_titles > 0 then
             summary = summary .. "\n\n" .. table.concat(failed_titles, "\n")
@@ -1384,7 +1389,10 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     local downloaded = Storage:getWork(work_id)
     local title = view.title or work_id
     local parts = {}
-    if downloaded then parts[#parts + 1] = _("скачана") end
+    if downloaded then
+        parts[#parts + 1] = _("скачана")
+        if downloaded.is_paid then parts[#parts + 1] = "₽" end
+    end
     local shelf = shelfShortLabel(view.inLibraryState)
     if shelf then parts[#parts + 1] = shelf end
     if view.isFinished == false then parts[#parts + 1] = _("онгоинг") end
@@ -1677,6 +1685,19 @@ function AuthorToday:buildWorkActionItems(lib_work)
             self:refreshMenu()
         end,
     }
+    -- платная некупленная книга: покупка сохранённым на сервере способом
+    -- (баланс / сохранённые карты); цена — из манифеста прошлой синхронизации
+    local buy_view = enrichWork(lib_work)
+    if buy_view.is_paid then
+        items[#items + 1] = {
+            text = buy_view.price
+                and T(_("Купить книгу (%1 руб.)"), tostring(buy_view.price))
+                or _("Купить книгу"),
+            callback = function()
+                self:openBuyWorkMenu(lib_work)
+            end,
+        }
+    end
     if downloaded then
         for _, action in ipairs(self:downloadedWorkActions(downloaded,
             _("Удалить скачанный файл и кеш"), function() self:refreshMenu() end)) do
@@ -1913,7 +1934,13 @@ function AuthorToday:workRowMenuItem(row, prefix)
         lastChapterProgress = row.lastChapterProgress,
     }
     local parts = {}
-    if Storage:getWork(tostring(row.id)) then parts[#parts + 1] = _("скачана") end
+    local manifest_row = Storage:getWork(tostring(row.id))
+    if manifest_row then
+        parts[#parts + 1] = _("скачана")
+        -- скачанная, но не купленная платная книга = ознакомительный фрагмент
+        -- (по требованию пользователя — короткий значок, ₽ есть в шрифте)
+        if manifest_row.is_paid then parts[#parts + 1] = "₽" end
+    end
     local shelf = shelfShortLabel(lib_work.inLibraryState)
     if shelf then parts[#parts + 1] = shelf end
     if lib_work.isFinished == false then parts[#parts + 1] = _("онгоинг") end
@@ -2043,6 +2070,16 @@ function AuthorToday:buildBookInfoItems(info)
         status_line and T(_("Статус: %1"), status_line),
         accessLabelOfDetails(d) or (web and web.access and T(_("Доступ: %1"), web.access))
     )
+    -- платная некупленная книга: покупка прямо со страницы «О книге»
+    -- (даже если книга ещё не скачана и манифеста с is_paid нет)
+    if d and tonumber(d.price) and tonumber(d.price) > 0 and d.isPurchased ~= true then
+        items[#items + 1] = {
+            text = T(_("Купить книгу (%1 руб.)"), tostring(tonumber(d.price))),
+            callback = function()
+                self:openBuyWorkMenu(info.lib_work or { id = info.work_id, title = d.title })
+            end,
+        }
+    end
     if #items == 0 then
         items[#items + 1] = infoItem(_("Данные книги появятся после обновления."))
     end
@@ -2790,6 +2827,8 @@ function AuthorToday:buildDownloadedItems()
     for work_index, work in ipairs(works) do
         local title = tostring(work.title or work.id)
         local parts = {}
+        -- скачанная платная некупленная книга — ознакомительный фрагмент (₽)
+        if work.is_paid then parts[#parts + 1] = "₽" end
         local shelf = shelfShortLabel(work.in_library_state)
         if shelf then parts[#parts + 1] = shelf end
         if work.chapters and #work.chapters > 0 then
@@ -2865,6 +2904,180 @@ function AuthorToday:downloadedWorkActions(work, delete_label, after_delete)
             end,
         },
     }
+end
+
+-- ------------------------------------------------------------------
+-- Покупка книги: сохранённый на сервере способ оплаты (баланс/карты)
+-- ------------------------------------------------------------------
+
+-- Подписи известных id способов оплаты (список отдаёт сервер в
+-- pay-setting; неизвестные id показываются как есть).
+local PAY_METHOD_LABELS = {
+    Balance = _("с баланса"),
+    CreditCard = _("банковская карта"),
+    YaKassa = _("ЮKassa"),
+    SberPay = _("SberPay"),
+    Tinkoff = _("Т-Банк"),
+    TinkoffCard = _("карта Т-Банка"),
+    PaySelection = _("PaySelection"),
+    CloudPayments = _("CloudPayments"),
+    PayAnyWay = _("PayAnyWay"),
+    Robokassa2 = _("Robokassa"),
+    Unitpay = _("Unitpay"),
+}
+
+--[[
+Покупка платной книги. Требования пользователя:
+  1) ТОЛЬКО осознанное подтверждение: перед любым списанием — ConfirmBox
+     с названием книги, ценой и способом; «тихих» списаний нет;
+  2) «сохранённый на сервере метод оплаты» — баланс аккаунта и/или
+     сохранённые карты (merchant/saved-cards), без ввода реквизитов.
+Запросы — те же, что у кнопки «Купить» на сайте: pay-setting →
+(saved-cards) → create-order с Bearer-токеном (см. AuthorTodayClient).
+]]
+function AuthorToday:openBuyWorkMenu(lib_work)
+    local work_id = tostring(lib_work.id)
+    networkJob(function()
+        if not self:prepareSync(false) then return end
+        Trapper:info(_("Author.Today: запрос настроек оплаты…"))
+        local details_result = Client:getWorkDetails(work_id)
+        if not details_result.ok then
+            Trapper:reset()
+            showError(details_result.error, 7)
+            return
+        end
+        local d = details_result.details
+        local price = tonumber(d.price)
+        if d.isPurchased == true then
+            Trapper:reset()
+            showInfo(_("Книга уже куплена — покупка не требуется."))
+            return
+        end
+        if not price or price <= 0 then
+            Trapper:reset()
+            showInfo(_("Книга бесплатна — покупка не требуется."))
+            return
+        end
+        local pay = Client:getPaySettings()
+        Trapper:reset()
+        if not pay.ok then
+            showError(pay.error, 7)
+            return
+        end
+        local title = d.title or lib_work.title or work_id
+        self:openSubmenu(T(_("Покупка — %1"), title), function()
+            return self:buildBuyMethodItems(work_id, title, price, pay)
+        end)
+    end)
+end
+
+-- Экран выбора способа: книга и цена сверху, баланс, включённые сервером
+-- способы. Если у способа есть сохранённые карты — выбор карты в подменю.
+function AuthorToday:buildBuyMethodItems(work_id, title, price, pay)
+    local items = {
+        infoItem(T(_("Книга: %1 — цена %2 руб."), title, tostring(price))),
+    }
+    if pay.balance ~= nil then
+        items[#items + 1] = infoItem(T(_("Баланс аккаунта: %1 руб."), tostring(pay.balance)))
+    end
+    -- имя `_` занято gettext (см. infoItem): внутри цикла вызывается `_(...)`
+    for method_index, method_id in ipairs(pay.pay_methods or {}) do
+        local label = PAY_METHOD_LABELS[method_id] or method_id
+        items[#items + 1] = {
+            text = T(_("Оплатить (%1)"), label),
+            callback = function()
+                if pay.save_card then
+                    self:chooseSavedCard(work_id, title, price, method_id, label)
+                else
+                    self:confirmBuyWork(work_id, title, price, method_id, nil, label)
+                end
+            end,
+        }
+    end
+    if #(pay.pay_methods or {}) == 0 then
+        items[#items + 1] = infoItem(_("Сервер не включил ни одного способа оплаты."))
+    end
+    return items
+end
+
+-- Сохранённые карты выбранного способа: тап по карте — подтверждение
+-- с её savedCardId; «Другая» — разовая оплата без сохранения.
+function AuthorToday:chooseSavedCard(work_id, title, price, method_id, label)
+    networkJob(function()
+        if not self:prepareSync(false) then return end
+        Trapper:info(_("Author.Today: сохранённые карты…"))
+        local cards = Client:getSavedCards(method_id)
+        Trapper:reset()
+        if not cards.ok or #(cards.cards or {}) == 0 then
+            self:confirmBuyWork(work_id, title, price, method_id, nil, label)
+            return
+        end
+        self:openSubmenu(T(_("Оплата (%1): сохранённые карты"), label), function()
+            local items = {}
+            for _, card in ipairs(cards.cards) do
+                items[#items + 1] = {
+                    text = card.label,
+                    callback = function()
+                        self:confirmBuyWork(work_id, title, price, method_id,
+                            card.id, label .. " — " .. card.label)
+                    end,
+                }
+            end
+            items[#items + 1] = {
+                text = _("Другая (разовая оплата, без сохранения)"),
+                callback = function()
+                    self:confirmBuyWork(work_id, title, price, method_id, nil, label)
+                end,
+            }
+            return items
+        end)
+    end)
+end
+
+-- ОСОЗНАННОЕ ПОДТВЕРЖДЕНИЕ перед списанием: книга, цена и способ — на
+-- экране, «Оплатить» — только по явному тапу. После успеха приложение
+-- предлагает сразу довоз фрагмента (полная синхронизация книги).
+function AuthorToday:confirmBuyWork(work_id, title, price, method_id, saved_card_id, label)
+    local text
+    if saved_card_id then
+        text = T(_("Купить «%1» за %2 руб.?\n\nСпособ: сохранённая карта (%3).\n\nСписание выполнит сервер Author.Today вашим сохранённым методом оплаты.\n\nПодтвердить покупку?"),
+            title, tostring(price), label)
+    else
+        text = T(_("Купить «%1» за %2 руб.?\n\nСпособ: %3.\n\nСписание выполнит сервер Author.Today.\n\nПодтвердить покупку?"),
+            title, tostring(price), label)
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Оплатить"),
+        cancel_text = _("Отмена"),
+        ok_callback = function()
+            networkJob(function()
+                if not self:prepareSync(false) then return end
+                Trapper:info(_("Author.Today: оформление оплаты…"))
+                local result = Client:createOrder(work_id, price, method_id, saved_card_id)
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error or "Оплата не выполнена", 8)
+                    return
+                end
+                if result.needs_confirmation and result.url then
+                    showLongInfo(T(_("Платёжная система требует подтверждения оплаты на своей стороне.\n\nСсылка для подтверждения:\n%1\n\nПосле оплаты запустите синхронизацию — все главы книги будут скачаны."),
+                        result.url))
+                    return
+                end
+                self:refreshMenu()
+                UIManager:show(ConfirmBox:new{
+                    text = T(_("Книга куплена (заказ %1).\n\nСкачать все главы сейчас?"),
+                        tostring(result.order_id or "-")),
+                    ok_text = _("Скачать"),
+                    cancel_text = _("Позже"),
+                    ok_callback = function()
+                        self:syncSingleWork({ id = tonumber(work_id) or work_id, title = title })
+                    end,
+                })
+            end)
+        end,
+    })
 end
 
 function AuthorToday:buildDownloadedWorkItems(work)
@@ -3533,6 +3746,47 @@ local function hasRawJSEscapes(text)
 end
 
 --[[
+Платная некупленная книга (по требованию пользователя): качаются ТОЛЬКО
+доступные главы. Проверено на живом сайте (2026-12, страница работы):
+бесплатные главы — ПЕРВЫЕ freeChapterCount штук, закрытые идут хвостом и
+помечены «Платный доступ» (icon-lock). Дополнительно работает реактивная
+защита: глава, которую сервер отказался отдать («Глава недоступна: …»),
+запоминается в манифесте (locked_chapters) и больше не запрашивается —
+если автор сделал бесплатными не первые главы, следующая синхронизация
+уже не дёргает закрытые. Метод объявлен для проверки в smoke-тесте.
+]]
+local function paidNotOwned(details)
+    local price = details and tonumber(details.price)
+    return price ~= nil and price > 0 and details.isPurchased ~= true
+end
+
+-- Закрытая глава платной книги (сервер отказал в тексте) — НЕ сбой сети:
+-- отказ приходит с HTTP 200 и сообщением, сетевые сбои — «(HTTP …)».
+local function isLockedChapterError(error_text)
+    return type(error_text) == "string"
+        and error_text:find("недоступна: ", 1, true) ~= nil
+end
+
+function AuthorToday:chaptersForSync(details, chapters_remote, prev_entry)
+    -- закрытые главы из прошлой синхронизации и лимит бесплатных — фильтруем
+    -- одним проходом (без дырок в массиве: ipairs после них обрывается)
+    local locked = prev_entry and prev_entry.locked_chapters
+    local limit = nil
+    if paidNotOwned(details) then
+        local free = tonumber(details.freeChapterCount)
+        if free and free > 0 then limit = free end
+    end
+    local result = {}
+    for index, ch in ipairs(chapters_remote or {}) do
+        if (limit == nil or index <= limit)
+            and not (locked and locked[tostring(ch.id)]) then
+            result[#result + 1] = ch
+        end
+    end
+    return result
+end
+
+--[[
 Меняется ли книга с прошлой синхронизации? Сверяем lastModificationTime
 (изменение текста/глав книги) с сохранённым при прошлой синхронизации.
 Именно lastModificationTime, а НЕ lastUpdateTime: последний меняется от любой
@@ -3554,6 +3808,11 @@ end
 function AuthorToday:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images)
     if not prev_entry then return false end
     if mode == "full" then return false end
+    -- книга была скачана как платный фрагмент, а ТЕПЕРЬ куплена: состав
+    -- глав для нас изменился — пересобираем, чтобы довоз закрытые главы
+    if prev_entry.is_paid and (details.isPurchased == true or not paidNotOwned(details)) then
+        return false
+    end
     if hasRawJSEscapes(prev_entry.author) or hasRawJSEscapes(prev_entry.title) then
         return false
     end
@@ -3707,6 +3966,12 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     last_sync = os.time(),
                     chapters = {},          -- главы собраны сервером, локального кеша нет
                     server_built = true,
+                    -- доступ к книге (для значка ₽ и довоза после покупки)
+                    is_paid = paidNotOwned(details),
+                    price = tonumber(details.price),
+                    is_purchased = details.isPurchased == true,
+                    free_chapter_count = tonumber(details.freeChapterCount),
+                    locked_chapters = (prev_entry and prev_entry.locked_chapters) or nil,
                     -- для пропуска неизменённых книг: параметр запроса и дата
                     -- изменения книги (lastUpdateTime меняется от активности
                     -- вокруг книги, для решения «качать ли» не годится)
@@ -3768,7 +4033,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local cache_root = Storage:getCacheDir()
     local cached_ids = Storage:getCachedChapterIds(work_id)
     local cached_meta = Storage:loadWorkMeta(work_id)
-    local to_fetch = ATUtils.diffChapters(chapters_remote, cached_ids, mode, cached_meta)
+    local to_fetch = ATUtils.diffChapters(
+        self:chaptersForSync(details, chapters_remote, prev_entry),
+        cached_ids, mode, cached_meta)
 
     -- Все главы уже в кеше и не изменились, файл собран с теми же настройками
     -- и на месте — пересборка FB2 не нужна: не переписываем файл и не считаем
@@ -3809,6 +4076,13 @@ function AuthorToday:syncOneWork(lib_work, stats)
     end
 
     local failed_chapters = {}
+    -- закрытые главы платной книги: прошлые (из манифеста) + новые (сейчас
+    -- сервер отказал) — сохраняются в манифест и больше не запрашиваются
+    local locked_chapters = {}
+    for id, title in pairs((prev_entry and prev_entry.locked_chapters) or {}) do
+        locked_chapters[id] = title
+    end
+    local locked_found = 0
     for i, chapter in ipairs(to_fetch) do
         Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
         local chapter_result = Client:fetchChapter(work_id, chapter.id)
@@ -3821,11 +4095,19 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 text_length = tonumber(chapter.textLength),
                 title = chapter.title,
             }
+        elseif isLockedChapterError(chapter_result.error) then
+            -- закрытая глава платной книги (не сбой сети): запоминаем и
+            -- пропускаем, в отчёте показываем отдельно
+            locked_chapters[chapter.id] = chapter.title or ""
+            locked_found = locked_found + 1
         else
             failed_chapters[#failed_chapters + 1] = chapter_result.error
         end
     end
     Storage:saveWorkMeta(work_id, cached_meta)
+    if stats and locked_found > 0 then
+        stats.locked = (stats.locked or 0) + locked_found
+    end
 
     -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
     -- иначе файлы .html.cache живут в {cache}/{workId} бесконечно
@@ -3924,6 +4206,13 @@ function AuthorToday:syncOneWork(lib_work, stats)
         in_library_state = current_state,
         last_sync = os.time(),
         chapters = {},
+        -- доступ к книге: платная некупленная = ознакомительный фрагмент
+        -- (значок ₽ в списках), закрытые главы — чтобы не пытаться снова
+        is_paid = paidNotOwned(details),
+        price = tonumber(details.price),
+        is_purchased = details.isPurchased == true,
+        free_chapter_count = tonumber(details.freeChapterCount),
+        locked_chapters = next(locked_chapters) and locked_chapters or nil,
         pushed_percent = pushed and pushed.percent or (prev_entry and prev_entry.pushed_percent),
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
         -- для пропуска неизменённых книг: дата изменения книги и настройки,
