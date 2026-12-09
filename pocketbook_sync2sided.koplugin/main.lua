@@ -423,6 +423,91 @@ function PocketbookTools:_toint(v)
     return tonumber(v)
 end
 
+-- Размер файла книги (байты). Признак «файл пересобран»: довоз глав меняет
+-- размер, а смена шрифта/переразбивка страниц — НЕТ. Отличает настоящий
+-- рост содержания от смены вёрстки.
+function PocketbookTools:_fileSize(path)
+    if not path or path == "" then return nil end
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok or type(lfs) ~= "table" then return nil end
+    local ok_attr, size = pcall(lfs.attributes, path, "size")
+    if not ok_attr then return nil end
+    return tonumber(size)
+end
+
+--[[
+Пересчёт СВОЕЙ записи позиции под выросший файл (та же математика, что и в
+приложении Author.Today): запись хранит долю вместе с объёмом на момент
+записи (file_size + total_pages). Если файл пересобран приложением
+(размер изменился) — доля масштабируется под новый объём:
+
+    новый_процент = старая_доля * старые_страницы / новые_страницы
+
+«100% старого файла + 20% нового объёма» → ~83%, а не вечные 100%.
+Смена шрифта размер файла не меняет — позиция не трогается. Вызывается,
+когда база PocketBook ничего более свежего не принесла (приложение ещё
+не синхронизировалось, а главы уже докачаны).
+]]
+function PocketbookTools:_rescaleOwnProgress()
+    local stored = self.ui.doc_settings:readSetting("pocketbook_sync_progress")
+    if type(stored) ~= "table" then return end
+    local ratio = tonumber(stored.ratio)
+    local old_pages = tonumber(stored.total_pages)
+    if not ratio or not old_pages or old_pages <= 0 then return end
+
+    local current_size = self:_fileSize(self.view.document.file)
+    if not current_size then return end
+
+    if not stored.file_size then
+        -- запись старой версии без размера файла: только дополняем её,
+        -- позицию не трогаем (нечем отличить рост от вёрстки)
+        stored.file_size = current_size
+        self.ui.doc_settings:saveSetting("pocketbook_sync_progress", stored)
+        return
+    end
+    if current_size == stored.file_size then return end
+
+    local new_pages = self.document:getTotalPagesInFlow(0)
+    if not new_pages or new_pages <= 0 then return end
+
+    local rescaled = ratio * old_pages / new_pages
+    if rescaled < 0 then rescaled = 0 end
+    if rescaled > 1 then rescaled = 1 end
+
+    if math.abs(rescaled - ratio) <= 0.001 then
+        -- объём изменился, но доля та же: обновляем только размер в записи
+        stored.file_size = current_size
+        self.ui.doc_settings:saveSetting("pocketbook_sync_progress", stored)
+        return
+    end
+
+    local target = math.floor(rescaled * new_pages + 0.5)
+    if target < 1 then target = 1 end
+    if target > new_pages then target = new_pages end
+    if target == self.document:getPageNumberInFlow(self.view.state.page) then return end
+
+    self.ui.doc_settings:saveSetting("pocketbook_sync_progress", {
+        ratio = rescaled,
+        percent = math.ceil(rescaled * 100),
+        current_page = target,
+        total_pages = new_pages,
+        file_size = current_size,
+        last_sync = os.time(),
+    })
+
+    local Event = require("ui/event")
+    self.ui:handleEvent(Event:new("GotoPage", target))
+
+    UIManager:show(InfoMessage:new{
+        text = T(_("Позиция пересчитана под новое содержание книги: %1%"),
+            math.floor(rescaled * 100 + 0.5)),
+        timeout = 4,
+    })
+    logger.info(string.format(
+        "PocketbookTools: own progress rescaled after file change, %.3f -> %.3f (%d B -> %d B)",
+        ratio, rescaled, stored.file_size, current_size))
+end
+
 -- Two-way sync, import half: apply the position stored in the PocketBook
 -- database when it is newer than our last write (i.e. it was changed
 -- externally, e.g. by the Author.Today app or by reading in the system reader).
@@ -436,7 +521,10 @@ function PocketbookTools:_importExternalProgress()
         if not folder or folder == "" or not file or file == "" then return end
 
         local book_id = self:_getBookIdCached(folder, file)
-        if not book_id then return end
+        if not book_id then
+            self:_rescaleOwnProgress()
+            return
+        end
 
         local stmt = pocketbook_db_conn:prepare([[
             SELECT cpage, npage, completed, opentime
@@ -446,13 +534,19 @@ function PocketbookTools:_importExternalProgress()
         ]])
         local row = stmt:reset():bind(book_id, self:_getCurrentProfileIdCached()):step()
         stmt:close()
-        if not row then return end
+        if not row then
+            self:_rescaleOwnProgress()
+            return
+        end
 
         local cpage = self:_toint(row[1]) or 0
         local npage = self:_toint(row[2]) or 0
         local opentime = self:_toint(row[4]) or 0
         -- cpage == 0 means "no real position stored", never jump backwards to it
-        if npage <= 0 or cpage <= 0 then return end
+        if npage <= 0 or cpage <= 0 then
+            self:_rescaleOwnProgress()
+            return
+        end
 
         -- Arbitration: the newer write wins. pocketbook_sync_progress.last_sync
         -- in the doc settings is the timestamp of our last write to the database.
@@ -460,6 +554,9 @@ function PocketbookTools:_importExternalProgress()
         local ko_last = (ko_progress and ko_progress.last_sync) or 0
         if opentime <= ko_last then
             logger.dbg("PocketbookTools: database position is not newer, keeping KOReader position")
+            -- база ничего свежего не принесла, но файл мог вырасти (приложение
+            -- докачало главы) — пересчитываем СВОЮ запись под новый объём
+            self:_rescaleOwnProgress()
             return
         end
 
@@ -493,6 +590,7 @@ function PocketbookTools:_importExternalProgress()
             percent = math.ceil(ratio * 100),
             current_page = target,
             total_pages = total_pages,
+            file_size = self:_fileSize(self.view.document.file),
             last_sync = os.time(),
         })
 
@@ -568,6 +666,7 @@ function PocketbookTools:_prepareSync()
         percent = math.ceil(progress_ratio * 100),
         current_page = page,
         total_pages = total_pages,
+        file_size = self:_fileSize(self.view.document.file),
         last_sync = os.time()
     })
 

@@ -8,11 +8,13 @@ app.lua — точка входа. С патча 0007 приложение — �
 
 Всё меню и все экраны плагина теперь живут в main.lua: правка кода в
 KOReader-плагине автоматически попадает и сюда (это и есть цель враппера).
-Здесь осталось только: домашний экран с одной кнопкой («Открыть
-Author.Today» — аналог «Инструменты → Author.Today» в KOReader), импорт
-cookies.txt при старте, разбор событий inkview в koshim и полоса прогресса
-HTTP (0006) поверх экранов плагина. Экраны v1 (список/сообщение/подключение,
-fetch_library, download_book) удалены — их заменило меню плагина.
+Здесь осталось только: прямой вход в меню плагина при старте (отдельного
+«домашнего» экрана больше нет — по требованию пользователя приложение
+сразу открывает меню Author.Today; BACK в корне меню закрывает
+приложение), импорт cookies.txt при старте, разбор событий inkview в
+koshim и полоса прогресса HTTP (0006) поверх экранов плагина. Экраны v1
+(список/сообщение/подключение, fetch_library, download_book) удалены —
+их заменило меню плагина.
 ]]
 local host = require("host")
 local ui = require("ui")
@@ -68,20 +70,6 @@ local KEY_BACK, KEY_HOME = 0x1b, 0x1a
 local app = {}
 
 local plugin = nil
-local home_rows = nil
-
--- Домашний экран приложения (вне меню плагина — точка входа в него)
-local function draw_home()
-    ui.clear()
-    ui.header("Author.Today Sync", "плагин Author.Today, нативно")
-    home_rows = ui.list({
-        { text = "Открыть Author.Today", highlight = true },
-        { text = "Выход" },
-    }, ui.HEADER_H + 8, ui.H() - ui.FOOTER_H)
-    ui.footer_bar(nil, "меню как в оригинальном плагине")
-    Refresh.after_paint()
-end
-UIM.paint_home = draw_home
 
 -- Импорт кук из data_dir/cookies.txt при старте. Файл НЕ удаляется:
 -- после успешного импорта переименовывается в cookies.imported (раньше
@@ -127,24 +115,20 @@ local function handle_tap(x, y)
         UIM:flush() -- отложенный кадр close(): один в конце события
         return
     end
-    local index = ui.hit_row(home_rows or {}, y)
-    if not index then return end
-    if index == 1 then
-        if plugin then plugin:onOpenAuthorTodayMenu() end
-        UIM:flush()
-    elseif index == 2 then
-        host.quit()
-    end
+    -- стек пуст (все меню закрыты) — приложение уже завершено в handle_key
 end
 
 local function handle_key(code)
     if not UIM:empty() then
         if code == KEY_HOME then
-            UIM:close_all() -- HOME всегда возвращает на домашний экран
+            UIM:close_all() -- HOME всегда закрывает все меню приложения
         else
             UIM:on_key(code)
         end
         UIM:flush()
+        -- BACK в корне меню (или HOME) опустошает стек — приложение закрыто:
+        -- отдельного «домашнего» экрана больше нет
+        if UIM:empty() then host.quit() end
         return
     end
     if code == KEY_BACK or code == KEY_HOME then host.quit() end
@@ -161,14 +145,22 @@ function app.on_event(evtype, par1, par2)
         plugin = AuthorToday:new()
         install_progress_bridge(plugin)
         plugin:init()
-        draw_home()
+        -- стартового «домашнего» экрана больше нет: приложение сразу
+        -- открывает меню плагина (требование пользователя)
+        plugin:onOpenAuthorTodayMenu()
     elseif evtype == 23 then      -- EVT_SHOW
         -- старт приложения / возврат из сна, системной читалки или
         -- клавиатуры: экран мог быть искажён чужой отрисовкой —
         -- ближайший paint идёт с полным обновом e-ink
         Refresh.request_full()
         local top = UIM:top()
-        if top and top.paint then top:paint() else draw_home() end
+        if top and top.paint then
+            top:paint()
+        else
+            -- стек пуст: меню закрыты, приложение завершено (handle_key
+            -- уже вызвал host.quit) — рисовать больше нечего
+            host.quit()
+        end
     elseif evtype == 29 then      -- EVT_POINTERUP (par1=x, par2=y). 29 одинаков
                                   -- в нумерации новых (DOWN=30/UP=29) и старых
                                   -- (DOWN=28/UP=29) прошивок.

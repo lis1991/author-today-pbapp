@@ -3729,6 +3729,107 @@ function AuthorToday:_bookIsOpen()
     return ok and type(ReaderUI) == "table" and ReaderUI.instance ~= nil
 end
 
+-- Обновляет progress_base под ТЕКУЩУЮ позицию: база всегда должна отражать
+-- «прочитано столько-то знаков из текущего объёма», иначе следующее
+-- масштабирование после довоза глав ошибётся (пересчитает от устаревшей
+-- доли). Вызывается при каждой зафиксированной отправке/усыновлении позиции.
+local function updateProgressBase(entry, percent, at)
+    if not entry or type(entry.progress_base) ~= "table" then return end
+    local total = tonumber(entry.progress_base.total)
+    if not total or total <= 0 then return end
+    percent = tonumber(percent) or 0
+    if percent < 0 then percent = 0 end
+    if percent > 1 then percent = 1 end
+    entry.progress_base = {
+        total = total,
+        percent = percent,
+        read = percent * total,
+        at = at or os.time(),
+    }
+end
+
+--[[
+Пересчёт позиции читателя под выросший файл (требование пользователя).
+
+Проблема: онгоинг дочитан до 100%, автор выложил новые главы — при
+синхронизации позиция остаётся 100% навсегда (и на устройстве, и на
+сервере уходит 100%), хотя честная позиция — «старые 100% из нового
+объёма», т.е. меньше.
+
+Решение: в манифесте хранится СВОЯ запись расчёта progress_base
+  { total = мера длины файла, percent = доля 0..1 относительно total,
+    read = прочитанный объём, at = момент расчёта }.
+Мера длины — сумма байт HTML глав (у серверной сборки — байты самого
+файла FB2): одна и та же мера у старого и нового расчёта, поэтому
+отношение переносится честно: 100% старого файла + 20% нового объёма →
+1000/1200 ≈ 83%, а не 100%.
+
+Сверка делается В МОМЕНТ ПОЛУЧЕНИЯ глав: syncOneWork вызывает этот метод
+сразу после сборки нового файла и до syncReadingStatus — пересчитанная
+доля пишется в sidecar (если книга не открыта), и дальше обычный
+арбитраж отправляет её на сервер. Для книг, собранных старой версией
+(без progress_base), первая синхронизация просто фиксирует базу.
+]]
+function AuthorToday:rescaleProgressAfterBuild(work_id, path, prev_entry, chapters_for_fb2)
+    local total_new = 0
+    for _, entry in ipairs(chapters_for_fb2 or {}) do
+        total_new = total_new + #(entry.html or "")
+    end
+    if total_new <= 0 and path then
+        -- серверная сборка (глав локально нет): мерой будет сам файл FB2
+        local file = io.open(path, "rb")
+        if file then
+            total_new = file:seek("end") or 0
+            file:close()
+        end
+    end
+    if total_new <= 0 then return nil end
+
+    local base_old = prev_entry and prev_entry.progress_base
+    local total_old = base_old and tonumber(base_old.total) or nil
+
+    -- позиция устройства в СТАРОМ файле: sidecar живёт своей жизнью
+    -- (KOReader читал книгу), база — запасной источник
+    local fraction_old = nil
+    local progress = path and Storage:readLocalProgress(path) or nil
+    if progress then fraction_old = tonumber(progress.percent) end
+    if fraction_old == nil and base_old then
+        fraction_old = tonumber(base_old.percent)
+    end
+
+    local read_old = nil
+    if total_old and total_old > 0 and fraction_old ~= nil then
+        read_old = math.min(fraction_old, 1) * total_old
+    elseif fraction_old ~= nil then
+        -- первая база для книги, собранной старой версией: фиксируем точку
+        read_old = math.min(fraction_old, 1) * total_new
+    end
+
+    local fraction_new = fraction_old
+    if read_old ~= nil and total_old and total_old > 0 and total_old < total_new then
+        fraction_new = read_old / total_new
+        if fraction_new < 0 then fraction_new = 0 end
+        if fraction_new > 1 then fraction_new = 1 end
+        -- файл вырос, но доля почти не сдвинулась (дописали пару абзацев) —
+        -- не трогаем sidecar ради шума
+        if fraction_old - fraction_new <= 0.0005 then fraction_new = fraction_old end
+    end
+
+    if fraction_old ~= nil and fraction_new < fraction_old - 0.0005
+        and not self:_bookIsOpen() then
+        -- позиция устройства рассчитана для старого файла — пишем
+        -- пересчитанную, KOReader и отправка на сервер получат её
+        Storage:writeLocalProgress(path, fraction_new)
+    end
+
+    return {
+        total = total_new,
+        percent = fraction_new or 0,
+        read = read_old or 0,
+        at = os.time(),
+    }
+end
+
 -- Существует ли файл (без чтения содержимого — io.open/close).
 function AuthorToday:fileExists(path)
     if type(path) ~= "string" or path == "" then return false end
@@ -3914,6 +4015,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
         if pushed then
             prev_entry.pushed_percent = pushed.percent
             prev_entry.pushed_at = pushed.at
+            -- база длины: позиция теперь относительно текущего файла
+            updateProgressBase(prev_entry, pushed.percent, pushed.at)
         end
         Storage:saveWork(prev_entry, true)
         if stats then stats.unchanged = stats.unchanged + 1 end
@@ -3953,11 +4056,15 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 if prev_entry and not prev_entry.server_built then
                     Storage:removeWorkCache(work_id)
                 end
+                -- файл пересобран: пересчитываем позицию читателя под новый
+                -- объём ДО синхронизации статуса (арбитраж увидит её)
+                local progress_base = self:rescaleProgressAfterBuild(
+                    work_id, path, prev_entry, nil)
                 local current_state = lib_work.inLibraryState
                     or (prev_entry and prev_entry.in_library_state)
                 local pushed = self:syncReadingStatus(work_id, details, path,
                     current_state, prev_entry, lib_work)
-                Storage:saveWork({
+                local entry = {
                     id = work_id,
                     title = meta.title,
                     author = meta.author,
@@ -3972,6 +4079,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     is_purchased = details.isPurchased == true,
                     free_chapter_count = tonumber(details.freeChapterCount),
                     locked_chapters = (prev_entry and prev_entry.locked_chapters) or nil,
+                    -- база расчёта позиции: прочитано read знаков из total
+                    progress_base = progress_base,
                     -- для пропуска неизменённых книг: параметр запроса и дата
                     -- изменения книги (lastUpdateTime меняется от активности
                     -- вокруг книги, для решения «качать ли» не годится)
@@ -3988,7 +4097,9 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     genre_ids = workGenreIds(details),
                     is_finished = details.isFinished,
                     last_update_time = details.lastUpdateTime or details.lastModificationTime,
-                }, true)
+                }
+                if pushed then updateProgressBase(entry, pushed.percent, pushed.at) end
+                Storage:saveWork(entry, true)
                 if stats then
                     if prev_entry then
                         stats.updated = stats.updated + 1
@@ -4069,6 +4180,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
         if pushed then
             prev_entry.pushed_percent = pushed.percent
             prev_entry.pushed_at = pushed.at
+            -- база длины: позиция теперь относительно текущего файла
+            updateProgressBase(prev_entry, pushed.percent, pushed.at)
         end
         Storage:saveWork(prev_entry, true)
         if stats then stats.unchanged = stats.unchanged + 1 end
@@ -4194,6 +4307,12 @@ function AuthorToday:syncOneWork(lib_work, stats)
         return false, "Не удалось записать файл " .. file_name
     end
 
+    -- файл пересобран (возможно, с новыми главами): пересчитываем позицию
+    -- читателя под новый объём ДО синхронизации статуса — арбитраж и
+    -- отправка на сервер увидят уже пересчитанную долю (см. метод)
+    local progress_base = self:rescaleProgressAfterBuild(
+        work_id, path, prev_entry, chapters_for_fb2)
+
     local current_state = lib_work.inLibraryState
         or (prev_entry and prev_entry.in_library_state)
     local pushed = self:syncReadingStatus(work_id, details, path,
@@ -4215,6 +4334,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
         locked_chapters = next(locked_chapters) and locked_chapters or nil,
         pushed_percent = pushed and pushed.percent or (prev_entry and prev_entry.pushed_percent),
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
+        -- база расчёта позиции: прочитано read знаков из total
+        progress_base = progress_base,
         -- для пропуска неизменённых книг: дата изменения книги и настройки,
         -- с которыми файл собран (смена настроек требует пересборки)
         built_add_cover = add_cover,
@@ -4230,6 +4351,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         is_finished = details.isFinished,
         last_update_time = details.lastUpdateTime or details.lastModificationTime,
     }
+    if pushed then updateProgressBase(manifest_entry, pushed.percent, pushed.at) end
     for _, chapter in ipairs(chapters_for_fb2) do
         manifest_entry.chapters[#manifest_entry.chapters + 1] = {
             id = chapter.id,

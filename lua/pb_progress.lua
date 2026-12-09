@@ -46,6 +46,38 @@ local CHANGED_DELTA = 0.005   -- 0.5%: «с позиции не читали» (
 local FINISHED_FRACTION = 0.98 -- «дочитана» для completed/полки (как в main.lua)
 local DEFAULT_NPAGE = 1000     -- npage для INSERT: строку ещё никто не писал
 
+--[[
+Устаревшая ли доля устройства после довоза глав (требование пользователя)?
+Манифест хранит progress_base { total, percent, read, at } — позицию,
+пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ глав («100% старого файла + 20% нового
+объёма → ~83%»). Если в базе устройства доля БОЛЬШЕ пересчитанной и её
+запись СТАРШЕ базы (читали до пересчёта, файл потом вырос) — устройство
+держит долю старого файла; на сервер ушли бы вечные 100%.
+
+Условия (все обязательны):
+  - база валидна (total > 0, percent — число);
+  - в базе устройства была реальная позиция (fraction > 0);
+  - доля базы больше пересчитанной на ≥ CHANGED_DELTA;
+  - запись базы устройства СТАРШЕ момента пересчёта (db_time < base.at):
+    чтение ПОСЛЕ синхронизации даёт db_time > base.at и не трогается.
+Возвращает исправленную долю (base.percent) или nil.
+]]
+function PB.staleDeviceFraction(db_time, db_fraction, base)
+    if type(base) ~= "table" then return nil end
+    local total = tonumber(base.total)
+    local base_percent = tonumber(base.percent)
+    local base_at = tonumber(base.at)
+    if not total or total <= 0 then return nil end
+    if not base_percent or not base_at then return nil end
+    local fraction = tonumber(db_fraction)
+    local time = tonumber(db_time)
+    if not fraction or fraction <= 0 or not time then return nil end
+    if fraction <= base_percent + CHANGED_DELTA then return nil end
+    if time >= base_at then return nil end
+    if base_percent < 0 or base_percent > 1 then return nil end
+    return base_percent
+end
+
 -- ------------------------------------------------------------------
 -- Соединение: одно на жизнь приложения, ошибки не фатальны
 -- ------------------------------------------------------------------
@@ -254,6 +286,33 @@ function PB.syncBook(ctx)
     local db = PB.readProgress(conn, path)
 
     -- ------------------------------------------------------------------
+    -- 0. Пересчёт после довоза глав (требование пользователя): манифест
+    --    хранит progress_base — позицию, пересчитанную В МОМЕНТ ПОЛУЧЕНИЯ
+    --    глав. Доля в базе устройства, записанная ДО пересчёта (100% старого
+    --    файла), устарела — исправляем её до пересчитанной, иначе на сервер
+    --    уйдут вечные 100% (см. PB.staleDeviceFraction).
+    -- ------------------------------------------------------------------
+    local manifest = nil
+    if type(storage.getWork) == "function" then
+        manifest = storage:getWork(tostring(work_id))
+    end
+    local corrected = nil
+    if db then
+        corrected = PB.staleDeviceFraction(db.time, db.fraction,
+            manifest and manifest.progress_base or nil)
+        if corrected ~= nil then
+            local ok, err = PB.writeProgress(conn, path, corrected, os.time())
+            if ok then
+                db = PB.readProgress(conn, path) or db
+                result.rescaled = corrected
+            else
+                host.log("pb_progress: не удалось записать пересчитанную долю:",
+                    tostring(err), path)
+            end
+        end
+    end
+
+    -- ------------------------------------------------------------------
     -- 1. Устройство прочитало свежее сервера → позицию базы на сервер.
     --    Источник записи в базе: системная читалка и/или KOReader
     --    (pocketbooktools) — оба пишут opentime = момент чтения.
@@ -323,6 +382,24 @@ function PB.syncBook(ctx)
     if new_pushed then
         pushed_store[tostring(work_id)] = new_pushed.percent
         storage:write("pb_progress_pushed", pushed_store)
+    end
+    -- база расчёта позиции в манифесте: держим её равной фактической позиции
+    -- устройства после этого прогона (отправили/усыновили/исправили) —
+    -- следующий пересчёт после довоза глав масштабирует от свежей точки
+    if manifest and type(manifest.progress_base) == "table"
+        and (result.pushed or result.adopted or corrected ~= nil) then
+        local total = tonumber(manifest.progress_base.total)
+        local final_fraction = result.adopted and server_fraction
+            or (db and db.fraction) or nil
+        if total and total > 0 and final_fraction and final_fraction > 0 then
+            if final_fraction > 1 then final_fraction = 1 end
+            manifest.progress_base.percent = final_fraction
+            manifest.progress_base.read = final_fraction * total
+            manifest.progress_base.at = os.time()
+            if type(storage.saveWork) == "function" then
+                storage:saveWork(manifest, true)
+            end
+        end
     end
     if result.pushed or result.adopted then
         local parts = { "pb_progress:", tostring(work_id) }

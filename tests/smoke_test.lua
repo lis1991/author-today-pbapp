@@ -447,10 +447,20 @@ check("ui: пакетный шрифт выбран по приоритету �
       mock_state.font and tostring(mock_state.font.name):match(want_font) ~= nil,
       mock_state.font and mock_state.font.name)
 check("app: EVT_INIT/EVT_SHOW доводят отрисовку до host.update", #update_log > 0)
+-- стартового «домашнего» экрана больше нет: EVT_INIT сразу открывает меню
+-- плагина (раньше стек после EVT_INIT был пуст — домэкран рисовался мимо UIM)
+local UIM_app = require("koshim.uimanager")
+check("app: домашнего экрана нет — меню открыто сразу после EVT_INIT",
+    not UIM_app:empty(),
+    "empty=" .. tostring(UIM_app:empty()))
 
 -- тап по пункту «О приложении» не должен ломать экран
 local ok_tap = pcall(app.on_event, 30, 100, 100) -- EVT_POINTERDOWN
 check("app.on_event(EVT_POINTERDOWN) без падений", ok_tap)
+
+-- закрыть меню приложения: следующие секции работают с пустым стеком,
+-- как до отказа от домашнего экрана
+UIM_app:close_all()
 
 ------------------------------------------------------------------------
 -- 9. pb_progress: мост к базе PocketBook (explorer-3.db)
@@ -868,6 +878,75 @@ check("main: библиотека — фрагмент помечен ₽ пос
         and tostring(lib_row25.info):find("скачана • ₽", 1, true) ~= nil,
     tostring(lib_row25.info))
 Storage:removeWork(888)
+
+-- k) масштабирование позиции после довоза глав (требование пользователя):
+--    100% старого файла + 20% нового объёма → ~83%, а не вечные 100%
+local orig_rlp = Storage.readLocalProgress
+local orig_wlp = Storage.writeLocalProgress
+local sidecar_written = nil
+local mock_percent = 1.0
+Storage.readLocalProgress = function(self, path) return { percent = mock_percent } end
+Storage.writeLocalProgress = function(self, path, fraction)
+    sidecar_written = fraction
+    return true
+end
+local rescaled_base = plugin25:rescaleProgressAfterBuild(777, "/tmp/x.fb2",
+    { progress_base = { total = 1000, percent = 1.0, read = 1000, at = 1 } },
+    { { html = string.rep("a", 1200) } })
+check("sync: довоз 20% объёма при 100% — позиция ~83%, sidecar исправлен",
+    rescaled_base ~= nil
+        and math.abs(rescaled_base.percent - 1000 / 1200) < 0.001
+        and math.abs(rescaled_base.read - 1000) < 0.001
+        and rescaled_base.total == 1200
+        and sidecar_written ~= nil
+        and math.abs(sidecar_written - 1000 / 1200) < 0.001,
+    tostring(rescaled_base and rescaled_base.percent) .. "/" .. tostring(sidecar_written))
+
+-- частичное чтение: 50% старого из выросшего объёма → 500/1200 ≈ 41.7%
+mock_percent = 0.5
+sidecar_written = nil
+local rescaled_half = plugin25:rescaleProgressAfterBuild(777, "/tmp/x.fb2",
+    { progress_base = { total = 1000, percent = 0.5, read = 500, at = 1 } },
+    { { html = string.rep("a", 1200) } })
+check("sync: 50% старого файла → ~41.7% нового объёма",
+    rescaled_half ~= nil
+        and math.abs(rescaled_half.percent - 500 / 1200) < 0.001
+        and math.abs(sidecar_written - 500 / 1200) < 0.001,
+    tostring(rescaled_half and rescaled_half.percent) .. "/" .. tostring(sidecar_written))
+
+-- без базы (книга старой версии): база только фиксируется, sidecar не трогается
+mock_percent = 1.0
+sidecar_written = nil
+local baseline = plugin25:rescaleProgressAfterBuild(777, "/tmp/x.fb2", nil,
+    { { html = string.rep("a", 800) } })
+check("sync: книга без базы — база фиксируется, позиция не трогается",
+    baseline ~= nil and baseline.total == 800 and baseline.percent == 1.0
+        and baseline.read == 800 and sidecar_written == nil,
+    tostring(baseline and baseline.percent) .. "/" .. tostring(sidecar_written))
+
+-- файл не вырос (перекачка без изменений): доля и sidecar не меняются
+sidecar_written = nil
+local no_growth = plugin25:rescaleProgressAfterBuild(777, "/tmp/x.fb2",
+    { progress_base = { total = 1200, percent = 1.0, read = 1200, at = 1 } },
+    { { html = string.rep("a", 1200) } })
+check("sync: файл не вырос — доля осталась, sidecar не пишется",
+    no_growth ~= nil and no_growth.percent == 1.0 and sidecar_written == nil,
+    tostring(no_growth and no_growth.percent) .. "/" .. tostring(sidecar_written))
+Storage.readLocalProgress = orig_rlp
+Storage.writeLocalProgress = orig_wlp
+
+-- l) pb_progress: решение об исправлении устаревшей доли устройства
+check("pb: доля старше базы и запись старше пересчёта — исправить",
+    PBProgress.staleDeviceFraction(100, 1.0,
+        { total = 1200, percent = 0.833, read = 1000, at = 200 }) == 0.833)
+check("pb: устройство читало ПОСЛЕ пересчёта — не трогать",
+    PBProgress.staleDeviceFraction(300, 1.0,
+        { total = 1200, percent = 0.833, read = 1000, at = 200 }) == nil)
+check("pb: доля в пределах дельты — не трогать",
+    PBProgress.staleDeviceFraction(100, 0.834,
+        { total = 1200, percent = 0.833, read = 1000, at = 200 }) == nil)
+check("pb: нет базы (книга не в манифесте) — не трогать",
+    PBProgress.staleDeviceFraction(100, 1.0, nil) == nil)
 
 ------------------------------------------------------------------------
 
