@@ -470,6 +470,72 @@ function ATWebParse.parseWorkPage(html)
     return result
 end
 
+-- Внутренность <div …>, открывающегося на позиции open (индекс «<»), с учётом
+-- вложенности (fr-view содержит вложенные div — простая ленивая регулярка
+-- до первого </div> обрезала бы тело поста на середине).
+local function divInner(html, open)
+    local close_open = html:find(">", open, true)
+    if not close_open then return nil end
+    local depth = 1
+    local pos = close_open + 1
+    while true do
+        local tag_open = html:find("<", pos, true)
+        if not tag_open then return nil end
+        local tag_end = html:find(">", tag_open, true)
+        if not tag_end then return nil end
+        local tag = html:sub(tag_open, tag_end)
+        local name = tag:match("^</%s*([%w%-]+)") or tag:match("^<%s*([%w%-]+)")
+        if name and name:lower() == "div" then
+            if tag:match("^</") then
+                depth = depth - 1
+                if depth == 0 then
+                    return html:sub(close_open + 1, tag_open - 1)
+                end
+            elseif tag:sub(-2) ~= "/>" then
+                depth = depth + 1
+            end
+        end
+        pos = tag_end + 1
+    end
+end
+
+--[[
+Страница поста https://author.today/post/{id} (окно чтения уведомления):
+заголовок — <h1> (запасной вариант — <title> до « / »), тело — блок
+div.fr-view.rich-content (редактор Froala): абзацы <p> по порядку, пустые
+пропускаются, абзац из одних картинок → «(иллюстрация)». Проверено на живой
+странице поста (патч 0031): у поста с фотографиями заголовок и 13 абзацев.
+{ title, paragraphs = {…} }; challenge/пусто → пустые поля.
+]]
+function ATWebParse.parsePostPage(html)
+    local result = { paragraphs = {} }
+    if type(html) ~= "string" or html == "" or ATWebParse.isChallengePage(html) then
+        return result
+    end
+    result.title = ATUtils.trim(toText(html:match("<h1[^>]*>([%s%S]-)</h1>")))
+    if result.title == "" then
+        -- <title> вида «Название / Автор @login. Опубликовано: …»
+        local page_title = toText(html:match("<title>(.-)</title>"))
+        result.title = ATUtils.trim((page_title:match("^(.-)%s*/") or page_title))
+    end
+    local open = html:find('<div[^>]*class="fr%-view rich%-content"')
+    if open then
+        local inner = divInner(html, open)
+        if inner then
+            for para_html in inner:gmatch("<p[^>]*>([%s%S]-)</p>") do
+                local para = ATUtils.trim(toText(para_html))
+                if para == "" and para_html:find("<img", 1, true) then
+                    para = "(иллюстрация)"
+                end
+                if para ~= "" then
+                    result.paragraphs[#result.paragraphs + 1] = para
+                end
+            end
+        end
+    end
+    return result
+end
+
 --[[
 Страница цикла https://author.today/work/series/{id}:
   { title, author_login, status, published_time, updated_time,

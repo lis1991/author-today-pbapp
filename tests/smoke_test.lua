@@ -948,25 +948,84 @@ check("pb: доля в пределах дельты — не трогать",
 check("pb: нет базы (книга не в манифесте) — не трогать",
     PBProgress.staleDeviceFraction(100, 1.0, nil) == nil)
 
--- n) уведомления сайта: парсер элемента ленты (схема сервером не
---    документирована — разбор терпимый), счётчики, лента, отметка, экран
-local n_item = Client.notificationFromItem({
-    Id = 12,
-    Text = "<b>Новая   глава</b> &nbsp;в «Цикле»",
-    Url = "https://author.today/work/12345/chapter/999",
-    CreationTime = "2026-12-09T18:30:00Z",
-    IsRead = false,
-    Category = "newChapter",
+-- n) уведомления сайта: разбор элементов ленты (реальная схема проверена
+--    живым аккаунтом, патч 0031), счётчики, лента, отметка, окно чтения поста
+local n_work = Client.notificationFromItem({
+    notificationId = "2d1dbef4-791d-4f3c-a024-6f70734b63ac",
+    type = "NewWork",
+    itemId = 689540,
+    title = "Игрок, забравшийся на вершину. Том 12[Аудио]",
+    annotation = "<p>2044 год. Мир игр давно изменился…</p>",
+    authorFIO = "Leach23",
+    workAuthorFIO = "Leach23",
+    workInLibraryState = "None",
+    coverUrl = "2026/11/21/d5791805252d47a6b981cb3f0771261f.jpg",
+    creationTime = "2026-12-09T14:42:22.259834Z",
+    isRead = false,
 })
-check("notif: элемент ленты — текст без html, work_id из ссылки, время",
-    n_item ~= nil
-        and n_item.text == "Новая глава в «Цикле»"
-        and n_item.work_id == 12345
-        and n_item.id == "12"
-        and n_item.read == false
-        and n_item.category == "newChapter"
-        and n_item.epoch ~= nil,
-    tostring(n_item and n_item.text) .. "/" .. tostring(n_item and n_item.work_id))
+check("notif: NewWork — payload книги, work_id, текст, время",
+    n_work ~= nil
+        and n_work.work_id == 689540
+        and n_work.work ~= nil and n_work.work.title ~= nil
+        and n_work.work.inLibraryState == "None"
+        and n_work.work.annotation:find("2044 год", 1, true) ~= nil
+        and n_work.text:find("Новая книга: «", 1, true) ~= nil
+        and n_work.text:find("Leach23", 1, true) ~= nil
+        and n_work.id == "2d1dbef4-791d-4f3c-a024-6f70734b63ac"
+        and n_work.read == false and n_work.epoch ~= nil,
+    tostring(n_work and n_work.text))
+local n_post = Client.notificationFromItem({
+    notificationId = "3b2f6871-22ab-4e1b-a339-7810781caa9b",
+    type = "NewPost",
+    itemId = 1014053,
+    title = "В деревне",
+    previewText = "Погоды стояли <b>предсказанные</b>. Потом стало пожёстче:",
+    authorFIO = "Любовь Федорова",
+    creationTime = "2026-12-09T19:17:11.857942Z",
+    isRead = false,
+})
+check("notif: NewPost — post_id, автор в строке, preview без тегов",
+    n_post ~= nil and n_post.post_id == 1014053
+        and n_post.text == "Любовь Федорова: новый пост «В деревне»"
+        and n_post.preview ~= nil
+        and n_post.preview:find("предсказанные", 1, true) ~= nil
+        and n_post.preview:find("<", 1, true) == nil,
+    tostring(n_post and n_post.text) .. "/" .. tostring(n_post and n_post.preview))
+local n_comment = Client.notificationFromItem({
+    type = "NewCommentReply",
+    rootId = 671897, rootType = "Work",
+    text = "Благодарю за внимание! 🤝&nbsp;",
+    authorFIO = "Автор Книги",
+    isRead = true,
+})
+check("notif: NewCommentReply — обсуждение книги → work_id, сущности убраны",
+    n_comment ~= nil and n_comment.work_id == 671897
+        and n_comment.text == "Автор Книги: Благодарю за внимание! 🤝"
+        and n_comment.read == true,
+    tostring(n_comment and n_comment.text))
+local n_coll = Client.notificationFromItem({
+    type = "CollectionUpdate",
+    itemId = 1482,
+    authorFIO = "Grizzliman",
+    collectionTitle = "Монстр, моб, непись или владыка подземелья",
+    isRead = false,
+})
+check("notif: CollectionUpdate — collection_id и название подборки",
+    n_coll ~= nil and n_coll.collection_id == 1482
+        and n_coll.text:find("обновление подборки «Монстр", 1, true) ~= nil,
+    tostring(n_coll and n_coll.text))
+local n_sys = Client.notificationFromItem({
+    type = "SystemNotification",
+    itemId = 0,
+    text = "Вы успешно оплатили доступ к произведению. Спасибо за покупку!",
+    isRead = false,
+})
+check("notif: SystemNotification — текст как есть, без переходов",
+    n_sys ~= nil
+        and n_sys.text:find("оплатили доступ", 1, true) ~= nil
+        and n_sys.work_id == nil and n_sys.post_id == nil
+        and n_sys.collection_id == nil,
+    tostring(n_sys and n_sys.text))
 check("notif: мусор без текста и ссылки → nil",
     Client.notificationFromItem("строка") == nil
         and Client.notificationFromItem({}) == nil)
@@ -997,15 +1056,19 @@ local orig_fetch_body = Client._fetchBody
 local captured_urls = {}
 Client.getJSON = function(self, url, headers)
     captured_urls[#captured_urls + 1] = url
-    return { ok = true, data = { Items = {
-        { id = 1, text = "уведомление один", workId = 7 },
-        { url = "https://author.today/work/888" },
-    }, More = true } }
+    return { ok = true, data = { items = {
+        { type = "NewWork", itemId = 689540, title = "Книга из ленты",
+            workAuthorFIO = "Автор Ленты", isRead = false,
+            creationTime = "2026-12-09T14:42:22Z" },
+        { type = "SystemNotification", itemId = 0,
+            text = "сообщение системы", isRead = true },
+    }, more = true } }
 end
 local feed_n = Client:getNotifications()
-check("notif: лента — take=20 по умолчанию, Items разобраны",
+check("notif: лента — take=20 по умолчанию, элементы разобраны (camelCase)",
     feed_n ~= nil and feed_n.ok == true and #feed_n.items == 2
-        and feed_n.items[1].work_id == 7 and feed_n.items[2].work_id == 888
+        and feed_n.items[1].work_id == 689540
+        and feed_n.items[2].text == "сообщение системы"
         and feed_n.more == true
         and captured_urls[1] and captured_urls[1]:find("take=20", 1, true) ~= nil,
     tostring(feed_n and #feed_n.items) .. "/" .. tostring(captured_urls[1]))
@@ -1028,6 +1091,47 @@ check("notif: отметить всё прочитанным — POST mark-all-a
     tostring(mark_n and mark_n.ok))
 Client._fetchBody = orig_fetch_body
 Client.ensureApiToken = orig_ensure
+
+-- окно чтения поста: ATWebParse.parsePostPage + Client:fetchPostText
+local ATWebParse = require("ATWebParse")
+local post_html = [[
+<html><head><title>Тест поста / Тест Автор @login. Опубликовано: 9 дек. 2026</title></head>
+<body><article class="post full-post">
+<div class="post-header"><h1>Тест поста</h1></div>
+<div class="fr-view rich-content"><p>Первый абзац текста.</p>
+<div class="gallery"><div><p>Абзац во вложенном div.</p></div></div>
+<p><img src="s.jpg" class="emojione" alt="🙂"> смайл и текст.</p>
+<p><img src="big.jpg"></p>
+<p></p>
+</div>
+</article></body></html>
+]]
+local parsed_post = ATWebParse.parsePostPage(post_html)
+check("notif: parsePostPage — заголовок, вложенные div, абзацы, иллюстрация",
+    parsed_post.title == "Тест поста"
+        and #parsed_post.paragraphs == 4
+        and parsed_post.paragraphs[1] == "Первый абзац текста."
+        and parsed_post.paragraphs[2] == "Абзац во вложенном div."
+        and parsed_post.paragraphs[3] == "🙂 смайл и текст."
+        and parsed_post.paragraphs[4] == "(иллюстрация)",
+    tostring(parsed_post.title) .. "/" .. table.concat(parsed_post.paragraphs, "|"))
+local orig_fetch_site = Client._fetchSitePage
+Client._fetchSitePage = function(self, url)
+    captured_urls[#captured_urls + 1] = url
+    return { ok = true, html = post_html }
+end
+local post_text = Client:fetchPostText(1014053)
+check("notif: fetchPostText — ok, заголовок и абзацы из страницы",
+    post_text ~= nil and post_text.ok == true
+        and post_text.title == "Тест поста" and #post_text.paragraphs == 4
+        and captured_urls[#captured_urls]:find("/post/1014053", 1, true) ~= nil,
+    tostring(post_text and post_text.ok))
+Client._fetchSitePage = function(self, url)
+    return { ok = true, html = "ddos-guard challenge page" }
+end
+check("notif: fetchPostText — заглушка DDoS-Guard → ошибка",
+    Client:fetchPostText(1).ok == false)
+Client._fetchSitePage = orig_fetch_site
 
 -- экран уведомлений: кеш → счётчик меню, строки списка, действия
 Storage:write("notification_cache", {

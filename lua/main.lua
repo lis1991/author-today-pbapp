@@ -723,9 +723,10 @@ end
   POST /v1/notification/mark-all-as-read.
 Кеш в настройках ("notification_cache"): счётчики + последние 50 уведомлений.
 Обновление: пункт «Обновить уведомления» в экране уведомлений и тихое
-автообновление после каждой успешной синхронизации книг. Схема элемента ленты
-сервером не документирована (страница модели BaseFeedItemApi в справке
-отдаёт ошибку) — разбор терпимый, см. AuthorTodayClient.notificationFromItem.
+автообновление после каждой успешной синхронизации книг. Реальная схема
+элемента проверена живым аккаунтом (патч 0031, ключи camelCase, типы
+NewWork/NewPost/CollectionUpdate/NewCommentReply/SystemNotification) — разбор
+см. AuthorTodayClient.notificationFromItem.
 ]]
 
 -- Суммарный непрочитанный счётчик из кеша (без сети): уведомления колокольчика
@@ -806,11 +807,43 @@ function AuthorToday:libraryWorkById(work_id)
     return nil
 end
 
--- Полный текст уведомления: при работе из уведомления с произведением —
--- сразу единое меню книги («О книге», скачивание, полка), иначе окно текста.
+--[[
+«Окно чтения» уведомления-поста: страница /post/{id} → заголовок + текст
+абзацами (Client:fetchPostText, ATWebParse.parsePostPage) — то же окно
+с прокруткой, что у описаний (showLongInfo). Если страница не скачалась
+(сеть/защита) — показываем то, что пришло в ленте (previewText), иначе
+сообщение об ошибке.
+]]
+function AuthorToday:openNotificationPost(n)
+    networkJob(function()
+        local post = Client:fetchPostText(n.post_id)
+        Trapper:reset()
+        if post.ok then
+            local lines = { (post.title and post.title ~= "") and post.title
+                or (n.text or "") }
+            if #post.paragraphs > 0 then
+                lines[#lines + 1] = ""
+                for _, para in ipairs(post.paragraphs) do
+                    lines[#lines + 1] = para
+                    lines[#lines + 1] = ""
+                end
+            end
+            showLongInfo(table.concat(lines, "\n"))
+        elseif n.preview and n.preview ~= "" then
+            showLongInfo((n.text or "") .. "\n\n" .. n.preview)
+        else
+            showError(post.error, 6)
+        end
+    end)
+end
+
+-- Переход из уведомления: произведение → единое меню книги (данные — из
+-- payload ленты, кеша библиотеки или просто id); пост → окно чтения текста
+-- поста; подборка → существующее окно подборки; остальное → полный текст.
 function AuthorToday:showNotificationDetails(n)
     if n.work_id then
-        local work = self:libraryWorkById(n.work_id)
+        local work = (type(n.work) == "table" and n.work.id and n.work)
+            or self:libraryWorkById(n.work_id)
             or { id = n.work_id, title = clipText(n.text, 60) }
         local title = work.title
             and T(_("Уведомление: %1"), clipText(work.title, 50))
@@ -820,15 +853,19 @@ function AuthorToday:showNotificationDetails(n)
         end)
         return
     end
+    if n.post_id then
+        self:openNotificationPost(n)
+        return
+    end
+    if n.collection_id then
+        self:openCollectionWindow(n.collection_id)
+        return
+    end
     local lines = {}
     if n.epoch then
         lines[#lines + 1] = os.date("%d.%m.%Y %H:%M", n.epoch)
     end
     lines[#lines + 1] = n.text or ""
-    if n.url then
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = T(_("Ссылка: %1"), n.url)
-    end
     showLongInfo(table.concat(lines, "\n"))
 end
 

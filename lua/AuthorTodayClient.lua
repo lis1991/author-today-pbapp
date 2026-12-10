@@ -1093,12 +1093,22 @@ end
 https://api.author.today/help («Методы API»):
   GET  /v1/notification/check   → счётчики (колокольчик / комментарии / ЛС);
   GET  /v1/notification/get?take=&category=&lastItemCreationTime= → лента
-        { Items = [BaseFeedItemApi], More, LastItemCreationTime, ShowUnread };
+        { items, more, lastItemCreationTime, showUnread };
   POST /v1/notification/mark-all-as-read.
-Схема элемента ленты (BaseFeedItemApi) справкой не раскрывается — страница
-/help/resourcemodel?modelName=BaseFeedItemApi отвечает ошибкой, поэтому поля
-разбираем терпимо: известные имена в обоих регистрах, HTML в тексте срезаем,
-id произведения достаём из ссылки. Неизвестные поля игнорируем.
+Реальный ответ ленты проверен живым аккаунтом (патч 0031): ключи camelCase
+(в справке — PascalCase), элемент полиморфный:
+
+  notificationId (guid), type, creationTime, isRead, authorFIO;
+  type="NewPost"          → itemId = id поста, title, previewText, category;
+  type="NewWork"          → itemId = id произведения + payload книги
+                            (title, annotation, coverUrl, workAuthorFIO,
+                            workInLibraryState, seriesTitle, status, price…);
+  type="CollectionUpdate" → itemId = id подборки, collectionTitle, works;
+  type="NewCommentReply"  → text = текст ответа, rootId/rootType
+                            ("Work" → обсуждение произведения);
+  type="SystemNotification" → text = сообщение (itemId = 0).
+
+Своего текста уведомления сайт в этих типах не присылает — собираем сами.
 ]]
 
 -- Счётчики уведомлений: { notifications, comments, pm } или nil (нет сети).
@@ -1117,52 +1127,92 @@ function AuthorTodayClient:getNotificationCounters()
     }
 end
 
--- Приводит элемент ленты к нашей записи. Возвращает nil, если в элементе нет
--- ни текста, ни ссылки (парсить нечего).
+local function notifStr(value)
+    return type(value) == "string" and value or ""
+end
+
+-- Приводит элемент ленты к нашей записи. Возвращает nil, если элемент без
+-- типа не несёт ни текста, ни заголовка (парсить нечего).
 function AuthorTodayClient.notificationFromItem(item)
     if type(item) ~= "table" then return nil end
-    local text = item.text or item.Text or item.message or item.Message
-        or item.html or item.Html or item.description or item.Description
-    local url = item.url or item.Url or item.link or item.Link
-        or item.href or ""
-    if type(url) ~= "string" then url = "" end
-    if type(text) ~= "string" or text == "" then
-        if url == "" then return nil end
-        text = url
-    end
-    -- текст может прийти HTML'ем: срезаем теги и разворачиваем частые сущности
-    text = text:gsub("<br%s*/?>", " "):gsub("<[^>]*>", " ")
-    text = text:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&quot;", '"')
-        :gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&#39;", "'")
-    text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    local ntype = notifStr(item.type or item.Type)
+    local item_id = tonumber(item.itemId or item.ItemId)
+    local raw_text = notifStr(item.text or item.Text)
+    local author = notifStr(item.authorFIO or item.AuthorFIO)
+    if author == "" then author = notifStr(item.workAuthorFIO) end
+    local title = notifStr(item.title or item.Title)
     local time = item.creationTime or item.CreationTime
-        or item.created or item.Created or item.date or item.Date
-    local id = item.id or item.Id
-    local read = item.isRead or item.IsRead or item.read or item.Read
-    local category = item.category or item.Category
-        or item.type or item.Type or ""
-    local work_id = tonumber(item.workId or item.WorkId)
-    if not work_id then
-        work_id = tonumber(url:match("/work/(%d+)"))
-    end
-    return {
-        id = id ~= nil and tostring(id) or nil,
-        text = text,
-        url = url ~= "" and url or nil,
+    local read = item.isRead or item.IsRead or item.read
+    local text
+    local n = {
+        id = item.notificationId and tostring(item.notificationId)
+            or (item.id ~= nil and tostring(item.id) or nil),
+        type = ntype ~= "" and ntype or nil,
         time = time ~= nil and tostring(time) or nil,
         epoch = ATUtils.parseIsoDate(time),
         read = read == true or read == 1,
-        category = type(category) == "string" and category ~= "" and category or nil,
-        work_id = work_id,
     }
+    -- запасные источники произведения (ответы без type: workId или url)
+    n.work_id = tonumber(item.workId or item.WorkId)
+    if not n.work_id then
+        local url = notifStr(item.url or item.Url)
+        n.work_id = tonumber(url:match("/work/(%d+)"))
+    end
+    if ntype == "NewWork" then
+        n.work_id = item_id
+        -- payload книги — для меню книги без похода в кеш библиотеки
+        n.work = {
+            id = item_id,
+            title = title ~= "" and title or nil,
+            authorFIO = author ~= "" and author or nil,
+            inLibraryState = item.workInLibraryState,
+            coverUrl = item.coverUrl,
+            annotation = ATWebParse.htmlToText(item.annotation),
+            seriesTitle = item.seriesTitle,
+        }
+        text = "Новая книга: «" .. (title ~= "" and title or tostring(item_id)) .. "»"
+        if author ~= "" then text = text .. " — " .. author end
+    elseif ntype == "NewPost" then
+        n.post_id = item_id
+        -- previewText — запасной текст окна чтения, если страница не скачается
+        n.preview = ATWebParse.htmlToText(item.previewText or item.PreviewText)
+        text = "новый пост «" .. (title ~= "" and title or tostring(item_id)) .. "»"
+        if author ~= "" then text = author .. ": " .. text end
+    elseif ntype == "CollectionUpdate" then
+        n.collection_id = item_id
+        text = "обновление подборки «"
+            .. notifStr(item.collectionTitle or item.CollectionTitle) .. "»"
+        if author ~= "" then text = author .. ": " .. text end
+    elseif ntype == "NewCommentReply" then
+        -- rootType="Work" → обсуждение произведения (rootId — id книги)
+        if (item.rootType or item.RootType) == "Work" then
+            n.work_id = tonumber(item.rootId or item.RootId)
+        end
+        text = raw_text ~= "" and raw_text or title
+        if author ~= "" then text = author .. ": " .. text end
+    else
+        -- SystemNotification и неизвестные типы: пришедший текст как есть
+        text = raw_text ~= "" and raw_text or title
+        if text == "" then
+            if item_id and item_id > 0 then
+                text = ntype ~= "" and (ntype .. " (id " .. item_id .. ")")
+                    or tostring(item_id)
+            else
+                return nil
+            end
+        end
+    end
+    -- текст может быть HTML'ем: теги срезаются, сущности декодируются
+    n.text = ATWebParse.htmlToText(text)
+    return n
 end
 
 --[[
 Лента уведомлений: GET /v1/notification/get?take=… (take 1..50, сервер
 требует параметр). last_epoch — «только уведомления после этого момента»
 (unix-время; сериализуем в UTC ISO как в library-diff).
-Возвращает { ok, items = [{id,text,url,time,epoch,read,category,work_id}],
-more } или { ok = false, error }.
+Возвращает { ok, items = [{id,type,text,preview,time,epoch,read,work_id,
+post_id,collection_id,work}], more } или { ok = false, error }.
 ]]
 function AuthorTodayClient:getNotifications(take, last_epoch)
     local prepared = self:ensureApiToken()
@@ -1230,6 +1280,24 @@ function AuthorTodayClient:_fetchSitePage(url)
             error = "Запрос заблокирован защитой сайта (DDoS-Guard). Попробуйте позже." }
     end
     return { ok = true, html = html }
+end
+
+--[[
+Текст поста для «окна чтения» уведомления-поста: GET /post/{id} (страница
+общедоступна; в cookie-режиме идёт с куками) → ATWebParse.parsePostPage.
+{ ok, title, paragraphs = {…} } | { ok = false, error }.
+]]
+function AuthorTodayClient:fetchPostText(post_id)
+    local page = self:_fetchSitePage(
+        string.format("%s/post/%s", self.WEB, tostring(post_id)))
+    if not page.ok then
+        return { ok = false, error = page.error or "страница поста недоступна" }
+    end
+    local parsed = ATWebParse.parsePostPage(page.html)
+    if (parsed.title or "") == "" and #parsed.paragraphs == 0 then
+        return { ok = false, error = "Не удалось разобрать страницу поста" }
+    end
+    return { ok = true, title = parsed.title, paragraphs = parsed.paragraphs }
 end
 
 --[[
