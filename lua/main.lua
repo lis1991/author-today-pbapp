@@ -103,6 +103,19 @@ local function infoItem(text)
     return { text = text, callback = function() end }
 end
 
+-- Обрезать длинный текст под ширину строки меню, не рвя UTF-8 (кириллица —
+-- 2 байта на символ): срезаем по байтам и откусываем хвостовые байты
+-- продолжения, если попали в середину символа.
+local function clipText(text, max_bytes)
+    if type(text) ~= "string" or #text <= max_bytes then return text end
+    local cut = text:sub(1, max_bytes)
+    while #cut > 0 and cut:byte(-1) >= 0x80 and cut:byte(-1) < 0xC0 do
+        cut = cut:sub(1, -2)
+    end
+    if #cut > 0 and cut:byte(-1) >= 0x80 then cut = cut:sub(1, -2) end
+    return cut .. "…"
+end
+
 -- Долгий текст (аннотация, примечания автора, описания цикла/подборки,
 -- «О себе» автора, список ошибок синхронизации): окно фиксированной высоты
 -- с прокруткой (закрытие — тап, timeout nil → не закрывается само).
@@ -657,6 +670,15 @@ function AuthorToday:buildMainMenuItems()
             self:showDownloadedBooks()
         end,
     }
+    local unread_notifications = self:notificationUnreadCount()
+    items[#items + 1] = {
+        text = unread_notifications > 0
+            and T(_("Уведомления сайта (%1)"), unread_notifications)
+            or _("Уведомления сайта"),
+        callback = function()
+            self:showNotifications()
+        end,
+    }
     items[#items + 1] = {
         text = _("Подборки (мои и подписки)"),
         callback = function()
@@ -685,6 +707,170 @@ function AuthorToday:buildMainMenuItems()
         text = _("Настройки"),
         callback = function()
             self:openSubmenu(_("Настройки Author.Today"), self.buildSettingsItems)
+        end,
+    }
+    return items
+end
+
+-- ------------------------------------------------------------------
+-- Уведомления сайта (колокольчик author.today)
+-- ------------------------------------------------------------------
+
+--[[
+Официальный API v1 (документация api.author.today/help):
+  GET  /v1/notification/check        → счётчики непрочитанного;
+  GET  /v1/notification/get?take=…   → лента уведомлений;
+  POST /v1/notification/mark-all-as-read.
+Кеш в настройках ("notification_cache"): счётчики + последние 50 уведомлений.
+Обновление: пункт «Обновить уведомления» в экране уведомлений и тихое
+автообновление после каждой успешной синхронизации книг. Схема элемента ленты
+сервером не документирована (страница модели BaseFeedItemApi в справке
+отдаёт ошибку) — разбор терпимый, см. AuthorTodayClient.notificationFromItem.
+]]
+
+-- Суммарный непрочитанный счётчик из кеша (без сети): уведомления колокольчика
+-- + комментарии + личные сообщения. Нет кеша — 0 (пункт меню без счётчика).
+function AuthorToday:notificationUnreadCount()
+    local cache = Storage:read("notification_cache")
+    local counters = cache and cache.counters
+    if not counters then return 0 end
+    return (tonumber(counters.notifications) or 0)
+        + (tonumber(counters.comments) or 0)
+        + (tonumber(counters.pm) or 0)
+end
+
+function AuthorToday:showNotifications()
+    self:openSubmenu(_("Уведомления сайта"), self.buildNotificationsItems)
+end
+
+--[[
+Загрузить счётчики и ленту в кеш (2 GET). Вызывать при активной сети внутри
+networkJob/Trapper: этот метод сам сеть НЕ открывает (чтобы не вкладывать
+networkJob в networkJob при автообновлении после синка). silent — ошибки не
+показываются (автообновление), иначе showError. Возвращает true при успехе.
+]]
+function AuthorToday:fetchNotifications(silent)
+    local counters = Client:getNotificationCounters()
+    local feed = Client:getNotifications(50)
+    if not counters and not feed.ok then
+        if not silent then
+            showError(feed.error or "Не удалось получить уведомления", 6)
+        end
+        return false
+    end
+    local cache = Storage:read("notification_cache") or {}
+    if counters then
+        cache.counters = counters
+        cache.fetched_at = os.time()
+    end
+    if feed.ok then
+        cache.items = feed.items
+        cache.fetched_at = os.time()
+    end
+    Storage:write("notification_cache", cache)
+    Storage:flush()
+    return true
+end
+
+-- Отметить все уведомления прочитанными (колокольчик) и освежить кеш.
+function AuthorToday:markNotificationsRead()
+    networkJob(function()
+        local result = Client:markAllNotificationsRead()
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 6)
+            return
+        end
+        -- перечитываем счётчики с сервера (ЛС и комментарии не входят в
+        -- «отметить всё» — их сервер сам оставил как есть)
+        pcall(self.fetchNotifications, self, true)
+        local cache = Storage:read("notification_cache")
+        if cache then
+            for _, n in ipairs(cache.items or {}) do n.read = true end
+            Storage:write("notification_cache", cache)
+            Storage:flush()
+        end
+        self:refreshMenu()
+        showInfo(_("Уведомления отмечены прочитанными."), 4)
+    end)
+end
+
+-- Книга из кеша библиотеки по id (для перехода из уведомления в меню книги).
+function AuthorToday:libraryWorkById(work_id)
+    local cache = Storage:read("library_cache")
+    if cache and type(cache.works) == "table" then
+        for _, work in ipairs(cache.works) do
+            if tonumber(work.id) == tonumber(work_id) then return work end
+        end
+    end
+    return nil
+end
+
+-- Полный текст уведомления: при работе из уведомления с произведением —
+-- сразу единое меню книги («О книге», скачивание, полка), иначе окно текста.
+function AuthorToday:showNotificationDetails(n)
+    if n.work_id then
+        local work = self:libraryWorkById(n.work_id)
+            or { id = n.work_id, title = clipText(n.text, 60) }
+        local title = work.title
+            and T(_("Уведомление: %1"), clipText(work.title, 50))
+            or T(_("Уведомление: книга %1"), tostring(n.work_id))
+        self:openSubmenu(title, function()
+            return self:buildLibraryWorkItems(work)
+        end)
+        return
+    end
+    local lines = {}
+    if n.epoch then
+        lines[#lines + 1] = os.date("%d.%m.%Y %H:%M", n.epoch)
+    end
+    lines[#lines + 1] = n.text or ""
+    if n.url then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = T(_("Ссылка: %1"), n.url)
+    end
+    showLongInfo(table.concat(lines, "\n"))
+end
+
+function AuthorToday:buildNotificationsItems()
+    local items = {}
+    local cache = Storage:read("notification_cache")
+    local counters = cache and cache.counters
+    if counters then
+        local fetched = cache.fetched_at and os.date(" (обновлено %d.%m %H:%M)", cache.fetched_at) or ""
+        items[#items + 1] = infoItem(T(_("Непрочитанные: уведомления %1, комментарии %2, личные сообщения %3%4"),
+            counters.notifications or 0, counters.comments or 0,
+            counters.pm or 0, fetched))
+    end
+    local list = (cache and cache.items) or {}
+    if #list == 0 then
+        items[#items + 1] = infoItem(
+            _("Список пуст — выберите «Обновить уведомления» (нужна сеть)."))
+    end
+    for _, n in ipairs(list) do
+        local dot = n.read and "" or "● "
+        local when = n.epoch and os.date("%d.%m %H:%M", n.epoch)
+            or clipText(n.time or "", 20)
+        items[#items + 1] = {
+            text = dot .. when .. " — " .. clipText(n.text, 120),
+            callback = function()
+                self:showNotificationDetails(n)
+            end,
+        }
+    end
+    items[#items + 1] = {
+        text = _("Обновить уведомления"),
+        callback = function()
+            networkJob(function()
+                self:fetchNotifications(false)
+                self:refreshMenu()
+            end)
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Отметить всё прочитанным"),
+        callback = function()
+            self:markNotificationsRead()
         end,
     }
     return items
@@ -832,6 +1018,9 @@ function AuthorToday:runSyncJob(works, mark_last_sync)
         if mark_last_sync then
             Storage:write("library_last_sync", os.time())
         end
+        -- уведомления сайта: тихо обновляем кеш, пока сеть активна — счётчик
+        -- в главном меню будет свежим; ошибки не мешают итогу синхронизации
+        pcall(self.fetchNotifications, self, true)
         self:refreshMenu()
         self:showSyncSummary(stats, failed)
     end)

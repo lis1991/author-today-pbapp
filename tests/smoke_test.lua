@@ -948,6 +948,128 @@ check("pb: доля в пределах дельты — не трогать",
 check("pb: нет базы (книга не в манифесте) — не трогать",
     PBProgress.staleDeviceFraction(100, 1.0, nil) == nil)
 
+-- n) уведомления сайта: парсер элемента ленты (схема сервером не
+--    документирована — разбор терпимый), счётчики, лента, отметка, экран
+local n_item = Client.notificationFromItem({
+    Id = 12,
+    Text = "<b>Новая   глава</b> &nbsp;в «Цикле»",
+    Url = "https://author.today/work/12345/chapter/999",
+    CreationTime = "2026-12-09T18:30:00Z",
+    IsRead = false,
+    Category = "newChapter",
+})
+check("notif: элемент ленты — текст без html, work_id из ссылки, время",
+    n_item ~= nil
+        and n_item.text == "Новая глава в «Цикле»"
+        and n_item.work_id == 12345
+        and n_item.id == "12"
+        and n_item.read == false
+        and n_item.category == "newChapter"
+        and n_item.epoch ~= nil,
+    tostring(n_item and n_item.text) .. "/" .. tostring(n_item and n_item.work_id))
+check("notif: мусор без текста и ссылки → nil",
+    Client.notificationFromItem("строка") == nil
+        and Client.notificationFromItem({}) == nil)
+
+local orig_getjson = Client.getJSON
+local fail_next_getjson = false
+Client.getJSON = function(self, url, headers)
+    if fail_next_getjson then return { ok = false, error = "HTTP 500" } end
+    if url:find("/v1/notification/check", 1, true) then
+        return { ok = true, data = {
+            UserNotificationCount = 3, UnreadCommentCount = 1, UnreadPMCount = 2 } }
+    end
+    return { ok = false, error = "HTTP 500" }
+end
+local counters_n = Client:getNotificationCounters()
+check("notif: счётчики check → notifications/comments/pm",
+    counters_n ~= nil and counters_n.notifications == 3
+        and counters_n.comments == 1 and counters_n.pm == 2,
+    tostring(counters_n))
+fail_next_getjson = true
+check("notif: ошибка сети → счётчики nil",
+    Client:getNotificationCounters() == nil)
+Client.getJSON = orig_getjson
+
+local orig_ensure = Client.ensureApiToken
+Client.ensureApiToken = function(self) return { ok = true } end
+local orig_fetch_body = Client._fetchBody
+local captured_urls = {}
+Client.getJSON = function(self, url, headers)
+    captured_urls[#captured_urls + 1] = url
+    return { ok = true, data = { Items = {
+        { id = 1, text = "уведомление один", workId = 7 },
+        { url = "https://author.today/work/888" },
+    }, More = true } }
+end
+local feed_n = Client:getNotifications()
+check("notif: лента — take=20 по умолчанию, Items разобраны",
+    feed_n ~= nil and feed_n.ok == true and #feed_n.items == 2
+        and feed_n.items[1].work_id == 7 and feed_n.items[2].work_id == 888
+        and feed_n.more == true
+        and captured_urls[1] and captured_urls[1]:find("take=20", 1, true) ~= nil,
+    tostring(feed_n and #feed_n.items) .. "/" .. tostring(captured_urls[1]))
+Client:getNotifications(99)
+check("notif: take ограничен сверху 50",
+    captured_urls[2] and captured_urls[2]:find("take=50", 1, true) ~= nil,
+    tostring(captured_urls[2]))
+Client.getJSON = orig_getjson
+
+local captured_posts = {}
+Client._fetchBody = function(self, opts)
+    captured_posts[#captured_posts + 1] = opts
+    return { ok = true, status = 200 }
+end
+local mark_n = Client:markAllNotificationsRead()
+check("notif: отметить всё прочитанным — POST mark-all-as-read",
+    mark_n ~= nil and mark_n.ok == true
+        and captured_posts[1].method == "POST"
+        and captured_posts[1].url:find("mark-all-as-read", 1, true) ~= nil,
+    tostring(mark_n and mark_n.ok))
+Client._fetchBody = orig_fetch_body
+Client.ensureApiToken = orig_ensure
+
+-- экран уведомлений: кеш → счётчик меню, строки списка, действия
+Storage:write("notification_cache", {
+    counters = { notifications = 3, comments = 1, pm = 2 },
+    items = {
+        { id = "1", text = string.rep("гл", 200), epoch = os.time() - 3600,
+            read = false, work_id = 777 },
+        { id = "2", text = "Ответ на комментарий", epoch = os.time(), read = true },
+    },
+    fetched_at = os.time(),
+})
+check("notif: суммарный непрочитанный счётчик = 6",
+    plugin25:notificationUnreadCount() == 6,
+    tostring(plugin25:notificationUnreadCount()))
+local notif_items = plugin25:buildNotificationsItems()
+local notif_texts = {}
+for _, it in ipairs(notif_items) do notif_texts[#notif_texts + 1] = tostring(it.text) end
+local notif_joined = table.concat(notif_texts, "\n")
+check("notif: экран — сводка, ● у непрочитанного, действия",
+    notif_joined:find("Непрочитанные: уведомления 3", 1, true) ~= nil
+        and notif_joined:find("● ", 1, true) ~= nil
+        and notif_joined:find("Обновить уведомления", 1, true) ~= nil
+        and notif_joined:find("Отметить всё прочитанным", 1, true) ~= nil,
+    tostring(#notif_items) .. " строк")
+check("notif: длинный текст уведомления обрезан без разрыва UTF-8",
+    #notif_items[2].text <= 150 and notif_items[2].text:find("…", 1, true) ~= nil,
+    tostring(#notif_items[2].text))
+local main_menu_n = plugin25:buildMainMenuItems()
+local menu_has_notif = false
+for _, it in ipairs(main_menu_n) do
+    if tostring(it.text):find("Уведомления сайта %(6%)") then menu_has_notif = true end
+end
+check("notif: пункт главного меню со счётчиком «Уведомления сайта (6)»",
+    menu_has_notif)
+plugin25:showNotificationDetails({ work_id = 777, text = "Новая глава" })
+check("notif: тап по уведомлению книги открывает меню книги",
+    plugin25._menu_stack ~= nil and #plugin25._menu_stack >= 1
+        and tostring(plugin25._menu_stack[#plugin25._menu_stack].title)
+            :find("Новая глава", 1, true) ~= nil,
+    tostring(plugin25._menu_stack and plugin25._menu_stack[#plugin25._menu_stack].title))
+plugin25:closeMenu()
+
 ------------------------------------------------------------------------
 
 print(string.format("\nИтого: %d ok, %d fail", passed, failed))

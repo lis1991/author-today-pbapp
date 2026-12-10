@@ -1085,6 +1085,136 @@ function AuthorTodayClient:updateProgress(work_id, chapter_id, work_progress, ch
 end
 
 -- ------------------------------------------------------------------
+-- Уведомления сайта (колокольчик)
+-- ------------------------------------------------------------------
+
+--[[
+Уведомления сайта — официальный API v1, документация
+https://api.author.today/help («Методы API»):
+  GET  /v1/notification/check   → счётчики (колокольчик / комментарии / ЛС);
+  GET  /v1/notification/get?take=&category=&lastItemCreationTime= → лента
+        { Items = [BaseFeedItemApi], More, LastItemCreationTime, ShowUnread };
+  POST /v1/notification/mark-all-as-read.
+Схема элемента ленты (BaseFeedItemApi) справкой не раскрывается — страница
+/help/resourcemodel?modelName=BaseFeedItemApi отвечает ошибкой, поэтому поля
+разбираем терпимо: известные имена в обоих регистрах, HTML в тексте срезаем,
+id произведения достаём из ссылки. Неизвестные поля игнорируем.
+]]
+
+-- Счётчики уведомлений: { notifications, comments, pm } или nil (нет сети).
+function AuthorTodayClient:getNotificationCounters()
+    local result = self:getJSON(self.API .. "/v1/notification/check",
+        self:apiHeaders())
+    if not result.ok then return nil end
+    local data = result.data or {}
+    local function num(a, b)
+        return tonumber(data[a] or data[b]) or 0
+    end
+    return {
+        notifications = num("UserNotificationCount", "userNotificationCount"),
+        comments = num("UnreadCommentCount", "unreadCommentCount"),
+        pm = num("UnreadPMCount", "unreadPMCount"),
+    }
+end
+
+-- Приводит элемент ленты к нашей записи. Возвращает nil, если в элементе нет
+-- ни текста, ни ссылки (парсить нечего).
+function AuthorTodayClient.notificationFromItem(item)
+    if type(item) ~= "table" then return nil end
+    local text = item.text or item.Text or item.message or item.Message
+        or item.html or item.Html or item.description or item.Description
+    local url = item.url or item.Url or item.link or item.Link
+        or item.href or ""
+    if type(url) ~= "string" then url = "" end
+    if type(text) ~= "string" or text == "" then
+        if url == "" then return nil end
+        text = url
+    end
+    -- текст может прийти HTML'ем: срезаем теги и разворачиваем частые сущности
+    text = text:gsub("<br%s*/?>", " "):gsub("<[^>]*>", " ")
+    text = text:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&quot;", '"')
+        :gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&#39;", "'")
+    text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    local time = item.creationTime or item.CreationTime
+        or item.created or item.Created or item.date or item.Date
+    local id = item.id or item.Id
+    local read = item.isRead or item.IsRead or item.read or item.Read
+    local category = item.category or item.Category
+        or item.type or item.Type or ""
+    local work_id = tonumber(item.workId or item.WorkId)
+    if not work_id then
+        work_id = tonumber(url:match("/work/(%d+)"))
+    end
+    return {
+        id = id ~= nil and tostring(id) or nil,
+        text = text,
+        url = url ~= "" and url or nil,
+        time = time ~= nil and tostring(time) or nil,
+        epoch = ATUtils.parseIsoDate(time),
+        read = read == true or read == 1,
+        category = type(category) == "string" and category ~= "" and category or nil,
+        work_id = work_id,
+    }
+end
+
+--[[
+Лента уведомлений: GET /v1/notification/get?take=… (take 1..50, сервер
+требует параметр). last_epoch — «только уведомления после этого момента»
+(unix-время; сериализуем в UTC ISO как в library-diff).
+Возвращает { ok, items = [{id,text,url,time,epoch,read,category,work_id}],
+more } или { ok = false, error }.
+]]
+function AuthorTodayClient:getNotifications(take, last_epoch)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then
+        return { ok = false, error = prepared.error or "Нет рабочего Bearer-токена" }
+    end
+    take = math.floor(tonumber(take) or 20)
+    if take < 1 then take = 1 end
+    if take > 50 then take = 50 end
+    local url = string.format("%s/v1/notification/get?take=%d", self.API, take)
+    if last_epoch then
+        url = url .. "&lastItemCreationTime=" ..
+            os.date("!%Y-%m-%dT%H:%M:%SZ", last_epoch)
+    end
+    local result = self:getJSON(url, self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить уведомления" }
+    end
+    local data = result.data or {}
+    local raw_items = data.Items or data.items or {}
+    local items = {}
+    for _, item in ipairs(type(raw_items) == "table" and raw_items or {}) do
+        local n = self.notificationFromItem(item)
+        if n then items[#items + 1] = n end
+    end
+    return {
+        ok = true,
+        items = items,
+        more = data.More == true or data.more == true,
+    }
+end
+
+-- Отметить все уведомления прочитанными (POST /v1/notification/mark-all-as-read).
+function AuthorTodayClient:markAllNotificationsRead()
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then
+        return { ok = false, error = prepared.error or "Нет рабочего Bearer-токена" }
+    end
+    local result = self:_fetchBody({
+        url = self.API .. "/v1/notification/mark-all-as-read",
+        method = "POST",
+        headers = self:apiHeaders(),
+        body = "{}",
+    })
+    if not result.ok then
+        return { ok = false, error = "Не удалось отметить уведомления (HTTP "
+            .. tostring(result.status) .. ")" }
+    end
+    return { ok = true }
+end
+
+-- ------------------------------------------------------------------
 -- Страницы сайта: книга, цикл, подборки, подписки (окна «О книге»)
 -- ------------------------------------------------------------------
 
